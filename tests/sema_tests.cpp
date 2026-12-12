@@ -457,6 +457,85 @@ void testCodeErrorsAndTemporaryLimits() {
     }
 }
 
+void testDeepNestedCodeBlockReturnBoundaries() {
+    // Deeply nested `return code { ... }` forces `returnFrames_` vector reallocation
+    // during recursive `analyzeExpr()`, verifying return type inference and boundaries.
+    const std::string valid =
+        "func deep(x: i32, flag: bool) i32 {\n"
+        "    code let outer = {\n"
+        "        if flag {\n"
+        "            return code {\n"
+        "                return code {\n"
+        "                    return code {\n"
+        "                        return code {\n"
+        "                            return code {\n"
+        "                                return x + 1;\n"
+        "                            };\n"
+        "                        };\n"
+        "                    };\n"
+        "                };\n"
+        "            };\n"
+        "        }\n"
+        "        return code {\n"
+        "            let innerBool = code {\n"
+        "                return x > 0;\n"
+        "            };\n"
+        "            if innerBool {\n"
+        "                return x * 2;\n"
+        "            }\n"
+        "            return 0;\n"
+        "        };\n"
+        "    };\n"
+        "    return outer;\n"
+        "}\n";
+
+    const LexResult lexed = lex(valid);
+    const ParseResult parsed = parse(lexed);
+    CHECK(parsed.ok());
+    const SemaResult sema = analyze(parsed);
+    CHECK(sema.ok());
+
+    if (parsed.ok() && sema.ok()) {
+        const auto* outerDecl = dynamic_cast<const VarDeclStmt*>(
+            parsed.program.functions[0].body->statements[0].get());
+        CHECK(outerDecl != nullptr);
+        if (outerDecl) {
+            const auto* outerBlock =
+                dynamic_cast<const CodeBlockExpr*>(outerDecl->initializer.get());
+            CHECK(outerBlock != nullptr);
+            if (outerBlock) {
+                CHECK(sema.codeBlockReturnTypes.at(outerBlock) == Type::I32);
+            }
+        }
+    }
+
+    // Mismatched return type across deeply nested Code Block branches must be caught.
+    const std::string mismatch =
+        "func badDeep(x: i32, flag: bool) i32 {\n"
+        "    code let outer = {\n"
+        "        if flag {\n"
+        "            return code {\n"
+        "                return code {\n"
+        "                    return code {\n"
+        "                        return code {\n"
+        "                            return x + 1;\n"
+        "                        };\n"
+        "                    };\n"
+        "                };\n"
+        "            };\n"
+        "        }\n"
+        "        return code {\n"
+        "            return true;\n"
+        "        };\n"
+        "    };\n"
+        "    return outer;\n"
+        "}\n";
+
+    const SemaResult badRes = analyzeSource(mismatch);
+    CHECK(!badRes.ok());
+    CHECK(hasErrorContaining(badRes, "inconsistent return type"));
+}
+
 }  // namespace
 
 int main() {
@@ -469,6 +548,7 @@ int main() {
     testCodeCoreProgramAndMetadata();
     testCodeContextPropagationAndMaterialization();
     testCodeErrorsAndTemporaryLimits();
+    testDeepNestedCodeBlockReturnBoundaries();
 
     if (gFailures != 0) {
         std::cerr << "sema_tests failed with " << gFailures << " failure(s).\n";

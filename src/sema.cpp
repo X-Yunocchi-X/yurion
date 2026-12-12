@@ -568,9 +568,10 @@ private:
     }
 
     void analyzeReturn(const ReturnStmt& stmt) {
-        ReturnFrame& frame = returnFrames_.back();
+        const std::size_t frameIndex = returnFrames_.size() - 1;
+        const bool isCodeBlock = returnFrames_[frameIndex].isCodeBlock;
 
-        if (frame.isCodeBlock) {
+        if (isCodeBlock) {
             if (!stmt.value) {
                 addError("'code' block cannot have empty return; Code<void> is not supported",
                          stmt.offset);
@@ -585,6 +586,9 @@ private:
             if (valType.base == Type::Error) {
                 return;
             }
+            // Re-acquire frame after `analyzeExpr`: nested Code blocks can push onto
+            // `returnFrames_` and reallocate its storage.
+            ReturnFrame& frame = returnFrames_[frameIndex];
             if (!frame.hasInferredType) {
                 frame.expectedReturnType = valType.base;
                 frame.hasInferredType = true;
@@ -598,7 +602,7 @@ private:
         }
 
         // Function return boundary.
-        const Type expected = frame.expectedReturnType;
+        const Type expected = returnFrames_[frameIndex].expectedReturnType;
         if (expected == Type::Void) {
             if (stmt.value) {
                 (void)analyzeExpr(*stmt.value);
