@@ -52,5 +52,47 @@ set_target_properties(lexer_tests PROPERTIES
 
 target_link_libraries(lexer_tests PRIVATE yurion_lexer)
 
+add_library(yurion_parser STATIC src/parser.cpp)
+
+set_target_properties(yurion_parser PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(yurion_parser PUBLIC yurion_lexer)
+
+add_library(yurion_sema STATIC src/sema.cpp)
+
+set_target_properties(yurion_sema PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(yurion_sema PUBLIC yurion_parser)
+
+add_executable(parser_tests tests/parser_tests.cpp)
+
+set_target_properties(parser_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(parser_tests PRIVATE yurion_parser)
+
+add_executable(sema_tests tests/sema_tests.cpp)
+
+set_target_properties(sema_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(sema_tests PRIVATE yurion_sema)
+
 enable_testing()
 add_test(NAME yurion_lexer_tests COMMAND lexer_tests)
+add_test(NAME yurion_parser_tests COMMAND parser_tests)
+add_test(NAME yurion_sema_tests COMMAND sema_tests)

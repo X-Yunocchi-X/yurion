@@ -17,7 +17,6 @@ enum class TokenKind {
     KwReturn,
     KwIf,
     KwElse,
-    KwWhile,
     KwFor,
     KwIn,
     KwTrue,

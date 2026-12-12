@@ -37,7 +37,6 @@ TokenKind classifyIdentifier(std::string_view text) {
     if (text == "return") return TokenKind::KwReturn;
     if (text == "if") return TokenKind::KwIf;
     if (text == "else") return TokenKind::KwElse;
-    if (text == "while") return TokenKind::KwWhile;
     if (text == "for") return TokenKind::KwFor;
     if (text == "in") return TokenKind::KwIn;
     if (text == "true") return TokenKind::KwTrue;
@@ -298,7 +297,6 @@ std::string_view tokenKindName(TokenKind kind) {
         case TokenKind::KwReturn: return "KwReturn";
         case TokenKind::KwIf: return "KwIf";
         case TokenKind::KwElse: return "KwElse";
-        case TokenKind::KwWhile: return "KwWhile";
         case TokenKind::KwFor: return "KwFor";
         case TokenKind::KwIn: return "KwIn";
         case TokenKind::KwTrue: return "KwTrue";

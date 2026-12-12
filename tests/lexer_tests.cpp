@@ -94,8 +94,8 @@ void testAddFunction() {
 
 void testKeywordsAndIdentifiers() {
     const std::string source =
-        "func export let var const return if else while for in true false "
-        "fn mut i32 usize isize void Func VAR True func1 letter variable _x_9";
+        "func export let var const return if else for in true false "
+        "fn mut while i32 usize isize void Func VAR True func1 letter variable _x_9";
 
     const LexResult result = yurion::lex(source);
     checkTokens(__LINE__, result, {
@@ -107,13 +107,13 @@ void testKeywordsAndIdentifiers() {
         {TokenKind::KwReturn, "return"},
         {TokenKind::KwIf, "if"},
         {TokenKind::KwElse, "else"},
-        {TokenKind::KwWhile, "while"},
         {TokenKind::KwFor, "for"},
         {TokenKind::KwIn, "in"},
         {TokenKind::KwTrue, "true"},
         {TokenKind::KwFalse, "false"},
         {TokenKind::Identifier, "fn"},
         {TokenKind::Identifier, "mut"},
+        {TokenKind::Identifier, "while"},
         {TokenKind::Identifier, "i32"},
         {TokenKind::Identifier, "usize"},
         {TokenKind::Identifier, "isize"},
