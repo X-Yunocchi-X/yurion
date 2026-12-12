@@ -95,7 +95,8 @@ void testAddFunction() {
 void testKeywordsAndIdentifiers() {
     const std::string source =
         "func export code let var const return if else for in true false "
-        "fn mut while code1 i32 usize isize void Func VAR True func1 letter variable _x_9";
+        "requires ensures prove assert trustme "
+        "fn mut while code1 to guarantees result i32 usize isize void Func VAR True func1 letter variable _x_9";
 
     const LexResult result = yurion::lex(source);
     checkTokens(__LINE__, result, {
@@ -112,10 +113,18 @@ void testKeywordsAndIdentifiers() {
         {TokenKind::KwIn, "in"},
         {TokenKind::KwTrue, "true"},
         {TokenKind::KwFalse, "false"},
+        {TokenKind::KwRequires, "requires"},
+        {TokenKind::KwEnsures, "ensures"},
+        {TokenKind::KwProve, "prove"},
+        {TokenKind::KwAssert, "assert"},
+        {TokenKind::KwTrustme, "trustme"},
         {TokenKind::Identifier, "fn"},
         {TokenKind::Identifier, "mut"},
         {TokenKind::Identifier, "while"},
         {TokenKind::Identifier, "code1"},
+        {TokenKind::Identifier, "to"},
+        {TokenKind::Identifier, "guarantees"},
+        {TokenKind::Identifier, "result"},
         {TokenKind::Identifier, "i32"},
         {TokenKind::Identifier, "usize"},
         {TokenKind::Identifier, "isize"},
@@ -212,12 +221,15 @@ void testOperatorBoundariesAndNonComments() {
     // - `<<==` -> LessLessEqual + Equal
     // - `>>==` -> GreaterGreaterEqual + Equal
     // - `a++++` -> Identifier + PlusPlus + PlusPlus (lexical validity only)
-    const std::string source = "... -> - -- -= /* <<== >>== a++++";
+    const std::string source = "... ..= ..== -> - -- -= /* <<== >>== a++++";
 
     const LexResult result = yurion::lex(source);
     checkTokens(__LINE__, result, {
         {TokenKind::DotDot, ".."},
         {TokenKind::Dot, "."},
+        {TokenKind::DotDotEqual, "..="},
+        {TokenKind::DotDotEqual, "..="},
+        {TokenKind::Equal, "="},
         {TokenKind::Arrow, "->"},
         {TokenKind::Minus, "-"},
         {TokenKind::MinusMinus, "--"},

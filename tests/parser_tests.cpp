@@ -249,6 +249,10 @@ void testSyntaxErrors() {
         "func f(x: i32) i32 { return x -> add; }",
         "func f(x: i32) i32 { return x -> 123; }",
         "func f(x: i32) i32 { return x -> (add)(); }",
+        "func f(x: i32) i32 requires { return x; }",
+        "func f(x: i32) i32 { prove x > 0 }",
+        "func f(x: i32) i32 { assert ; return x; }",
+        "func f(x: i32) i32 { trustme x > 0 }",
     };
 
     for (const auto& src : invalidPrograms) {
@@ -357,6 +361,101 @@ void testCodeAndArrowCallParsing() {
     }
 }
 
+void testContractsRangesAndChainedComparisons() {
+    // 1) Function contracts, inclusive/exclusive ranges, and local contract statements
+    {
+        const std::string source =
+            "code func square(x: i32) i32\n"
+            "    requires x in 0..100\n"
+            "    ensures result in 0..=9801\n"
+            "{\n"
+            "    let y = x * x;\n"
+            "    prove y >= 0;\n"
+            "    assert y in 0..=9801;\n"
+            "    trustme 0 <= y <= 9801;\n"
+            "    return y;\n"
+            "}\n";
+
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto& fn = res.program.functions[0];
+            CHECK(fn.isCode && fn.contracts.size() == 2);
+            if (fn.contracts.size() == 2) {
+                CHECK(fn.contracts[0].kind == ContractClauseKind::Requires);
+                const auto* inOpen = dynamic_cast<const InExpr*>(fn.contracts[0].predicate.get());
+                CHECK(inOpen != nullptr);
+                const auto* openRange =
+                    inOpen ? dynamic_cast<const RangeExpr*>(inOpen->domain.get()) : nullptr;
+                CHECK(openRange != nullptr && !openRange->isInclusive);
+
+                CHECK(fn.contracts[1].kind == ContractClauseKind::Ensures);
+                const auto* inClosed = dynamic_cast<const InExpr*>(fn.contracts[1].predicate.get());
+                CHECK(inClosed != nullptr);
+                const auto* closedRange =
+                    inClosed ? dynamic_cast<const RangeExpr*>(inClosed->domain.get()) : nullptr;
+                CHECK(closedRange != nullptr && closedRange->isInclusive);
+            }
+
+            const auto& stmts = fn.body->statements;
+            CHECK(stmts.size() == 5);
+            const auto* proveStmt = dynamic_cast<const ContractStmt*>(stmts[1].get());
+            const auto* assertStmt = dynamic_cast<const ContractStmt*>(stmts[2].get());
+            const auto* trustmeStmt = dynamic_cast<const ContractStmt*>(stmts[3].get());
+            CHECK(proveStmt != nullptr && proveStmt->kind == ContractStmtKind::Prove);
+            CHECK(assertStmt != nullptr && assertStmt->kind == ContractStmtKind::Assert);
+            CHECK(trustmeStmt != nullptr && trustmeStmt->kind == ContractStmtKind::Trustme);
+        }
+    }
+
+    // 2) Chained comparisons preserve single operand occurrence and work with && / ||
+    {
+        const std::string source =
+            "func check(a: i32, b: i32, c: i32) bool {\n"
+            "    return 0 <= f(a) < b <= c && a in 0..=10;\n"
+            "}\n";
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto* ret =
+                dynamic_cast<const ReturnStmt*>(res.program.functions[0].body->statements[0].get());
+            const auto* land = ret ? dynamic_cast<const BinaryExpr*>(ret->value.get()) : nullptr;
+            CHECK(land != nullptr && land->op == BinaryOp::LogicalAnd);
+            const auto* chain =
+                land ? dynamic_cast<const ChainedComparisonExpr*>(land->left.get()) : nullptr;
+            CHECK(chain != nullptr);
+            if (chain) {
+                CHECK(chain->operands.size() == 4);
+                CHECK(chain->ops.size() == 3);
+                CHECK(chain->ops[0] == BinaryOp::Le);
+                CHECK(chain->ops[1] == BinaryOp::Lt);
+                CHECK(chain->ops[2] == BinaryOp::Le);
+                CHECK(dynamic_cast<const CallExpr*>(chain->operands[1].get()) != nullptr);
+            }
+            CHECK(land && dynamic_cast<const InExpr*>(land->right.get()) != nullptr);
+        }
+    }
+
+    // 3) Inclusive range in for-in loop
+    {
+        const std::string source =
+            "func sum() i32 {\n"
+            "    var s = 0;\n"
+            "    for i in 0..=10 { s += i; }\n"
+            "    return s;\n"
+            "}\n";
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto* loop =
+                dynamic_cast<const ForInStmt*>(res.program.functions[0].body->statements[1].get());
+            const auto* range =
+                loop ? dynamic_cast<const RangeExpr*>(loop->iterable.get()) : nullptr;
+            CHECK(range != nullptr && range->isInclusive);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -366,6 +465,7 @@ int main() {
     testUnifiedForLoops();
     testSyntaxErrors();
     testCodeAndArrowCallParsing();
+    testContractsRangesAndChainedComparisons();
 
     if (gFailures != 0) {
         std::cerr << "parser_tests failed with " << gFailures << " failure(s).\n";

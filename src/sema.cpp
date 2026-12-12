@@ -254,6 +254,8 @@ private:
             }
         }
 
+        analyzeFunctionContracts(fn, retType);
+
         if (fn.body) {
             for (const auto& stmt : fn.body->statements) {
                 analyzeStmt(*stmt);
@@ -276,6 +278,64 @@ private:
         contextStack_.pop_back();
         currentFunctionIndex_ = std::nullopt;
         currentFunctionIsCode_ = false;
+    }
+
+    void analyzeFunctionContracts(const FunctionDecl& fn, Type retType) {
+        if (fn.contracts.empty()) {
+            return;
+        }
+
+        std::optional<SymbolId> ensuresResultSym;
+        bool reportedResultConflict = false;
+
+        for (const ContractClause& clause : fn.contracts) {
+            if (clause.kind == ContractClauseKind::Requires) {
+                const ExprType predType = analyzeExpr(*clause.predicate);
+                markMaterializedIfCode(*clause.predicate, predType);
+                if (predType.base != Type::Error && predType.base != Type::Bool) {
+                    addError("'requires' predicate must have type 'bool', got '" +
+                                 std::string(typeName(predType.base)) + "'",
+                             clause.predicate->offset);
+                }
+                continue;
+            }
+
+            // ContractClauseKind::Ensures
+            bool pushedResultScope = false;
+            if (retType != Type::Void && retType != Type::Error) {
+                if (scopes_.back().find("result") != scopes_.back().end()) {
+                    if (!reportedResultConflict) {
+                        addError("parameter named 'result' conflicts with return value 'result' in 'ensures'",
+                                 clause.offset);
+                        reportedResultConflict = true;
+                    }
+                } else {
+                    if (!ensuresResultSym.has_value()) {
+                        ensuresResultSym = createSymbol(
+                            "result",
+                            retType,
+                            fn.isCode ? ValueKind::Code : ValueKind::Value,
+                            BindingKind::ReturnResult);
+                        result_.ensuresResultSymbols[&fn] = *ensuresResultSym;
+                    }
+                    pushScope();
+                    scopes_.back().emplace("result", *ensuresResultSym);
+                    pushedResultScope = true;
+                }
+            }
+
+            const ExprType predType = analyzeExpr(*clause.predicate);
+            markMaterializedIfCode(*clause.predicate, predType);
+            if (predType.base != Type::Error && predType.base != Type::Bool) {
+                addError("'ensures' predicate must have type 'bool', got '" +
+                             std::string(typeName(predType.base)) + "'",
+                         clause.predicate->offset);
+            }
+
+            if (pushedResultScope) {
+                popScope();
+            }
+        }
     }
 
     void analyzeBlockInNewScope(const BlockStmt& block) {
@@ -327,6 +387,26 @@ private:
             const ExprType callType = analyzeCallExpr(*callStmt->call);
             markMaterializedIfCode(*callStmt->call, callType);
             return;
+        }
+        if (const auto* contractStmt = dynamic_cast<const ContractStmt*>(&stmt)) {
+            analyzeContractStmt(*contractStmt);
+            return;
+        }
+    }
+
+    void analyzeContractStmt(const ContractStmt& stmt) {
+        const ExprType predType = analyzeExpr(*stmt.predicate);
+        markMaterializedIfCode(*stmt.predicate, predType);
+        if (predType.base != Type::Error && predType.base != Type::Bool) {
+            const char* kw = "prove";
+            if (stmt.kind == ContractStmtKind::Assert) {
+                kw = "assert";
+            } else if (stmt.kind == ContractStmtKind::Trustme) {
+                kw = "trustme";
+            }
+            addError("'" + std::string(kw) + "' predicate must have type 'bool', got '" +
+                         std::string(typeName(predType.base)) + "'",
+                     stmt.predicate->offset);
         }
     }
 
@@ -508,6 +588,9 @@ private:
                 case BindingKind::LoopVar:
                     addError("cannot assign to loop variable '" + std::string(stmt.target) + "'",
                              stmt.offset);
+                    break;
+                case BindingKind::ReturnResult:
+                    addError("cannot assign to 'result'", stmt.offset);
                     break;
                 case BindingKind::Var:
                     break;
@@ -729,8 +812,72 @@ private:
         if (const auto* codeBlock = dynamic_cast<const CodeBlockExpr*>(&expr)) {
             return analyzeCodeBlockExpr(*codeBlock);
         }
+        if (const auto* inExpr = dynamic_cast<const InExpr*>(&expr)) {
+            return analyzeInExpr(*inExpr);
+        }
+        if (const auto* chainExpr = dynamic_cast<const ChainedComparisonExpr*>(&expr)) {
+            return analyzeChainedComparisonExpr(*chainExpr);
+        }
         addError("unsupported expression", expr.offset);
         return recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
+    }
+
+    ExprType analyzeInExpr(const InExpr& expr) {
+        const ValueKind outKind = inCodeContext() ? ValueKind::Code : ValueKind::Value;
+        const ExprType valType = analyzeExpr(*expr.value);
+        markMaterializedIfCode(*expr.value, valType);
+
+        if (const auto* range = dynamic_cast<const RangeExpr*>(expr.domain.get())) {
+            const ExprType startType = analyzeExpr(*range->start);
+            const ExprType endType = analyzeExpr(*range->end);
+            markMaterializedIfCode(*range->start, startType);
+            markMaterializedIfCode(*range->end, endType);
+
+            bool hasTypeErr = (valType.base == Type::Error || startType.base == Type::Error ||
+                               endType.base == Type::Error);
+            if (valType.base != Type::Error && valType.base != Type::I32) {
+                addError("'in' range check requires 'i32' value, got '" +
+                             std::string(typeName(valType.base)) + "'",
+                         expr.value->offset);
+                hasTypeErr = true;
+            }
+            if (startType.base != Type::Error && startType.base != Type::I32) {
+                addError("range start must have type 'i32', got '" +
+                             std::string(typeName(startType.base)) + "'",
+                         range->start->offset);
+                hasTypeErr = true;
+            }
+            if (endType.base != Type::Error && endType.base != Type::I32) {
+                addError("range end must have type 'i32', got '" +
+                             std::string(typeName(endType.base)) + "'",
+                         range->end->offset);
+                hasTypeErr = true;
+            }
+            return recordExpr(expr, ExprType{hasTypeErr ? Type::Error : Type::Bool, outKind});
+        }
+
+        addError("non-range 'in' membership check is not supported yet", expr.domain->offset);
+        return recordExpr(expr, ExprType{Type::Error, outKind});
+    }
+
+    ExprType analyzeChainedComparisonExpr(const ChainedComparisonExpr& expr) {
+        const ValueKind outKind = inCodeContext() ? ValueKind::Code : ValueKind::Value;
+        bool hasTypeErr = false;
+
+        for (const auto& operand : expr.operands) {
+            const ExprType opType = analyzeExpr(*operand);
+            markMaterializedIfCode(*operand, opType);
+            if (opType.base == Type::Error) {
+                hasTypeErr = true;
+            } else if (opType.base != Type::I32) {
+                addError("chained relational comparison requires 'i32' operands, got '" +
+                             std::string(typeName(opType.base)) + "'",
+                         operand->offset);
+                hasTypeErr = true;
+            }
+        }
+
+        return recordExpr(expr, ExprType{hasTypeErr ? Type::Error : Type::Bool, outKind});
     }
 
     ExprType analyzeNameExpr(const NameExpr& expr) {

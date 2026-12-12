@@ -191,6 +191,21 @@ private:
         fn.returnTypeName = retType->lexeme;
         fn.returnTypeOffset = retType->offset;
 
+        while (!hasError() &&
+               (peek().kind == TokenKind::KwRequires || peek().kind == TokenKind::KwEnsures)) {
+            const bool isRequires = (peek().kind == TokenKind::KwRequires);
+            const std::size_t clauseOffset = advance().offset;
+            auto predicate = parseExpr();
+            if (!predicate) {
+                return std::nullopt;
+            }
+            fn.contracts.push_back(ContractClause{
+                isRequires ? ContractClauseKind::Requires : ContractClauseKind::Ensures,
+                std::move(predicate),
+                clauseOffset,
+            });
+        }
+
         fn.body = parseBlock();
         if (!fn.body) {
             return std::nullopt;
@@ -239,6 +254,12 @@ private:
                 return parseIfStmt();
             case TokenKind::KwFor:
                 return parseForStmt();
+            case TokenKind::KwProve:
+                return parseContractStmt(ContractStmtKind::Prove);
+            case TokenKind::KwAssert:
+                return parseContractStmt(ContractStmtKind::Assert);
+            case TokenKind::KwTrustme:
+                return parseContractStmt(ContractStmtKind::Trustme);
             case TokenKind::Identifier:
                 return parseIdentifierStmt();
             default:
@@ -311,6 +332,18 @@ private:
             kind, nameTok->lexeme, typeName, typeOffset, std::move(init), startOffset, isCode);
     }
 
+    std::unique_ptr<Stmt> parseContractStmt(ContractStmtKind kind) {
+        const std::size_t startOffset = advance().offset;
+        auto predicate = parseExpr();
+        if (!predicate) {
+            return nullptr;
+        }
+        if (!expect(TokenKind::Semicolon, "expected ';' after contract statement")) {
+            return nullptr;
+        }
+        return std::make_unique<ContractStmt>(kind, std::move(predicate), startOffset);
+    }
+
     std::unique_ptr<Stmt> parseReturnStmt() {
         const std::size_t startOffset = advance().offset;
 
@@ -381,14 +414,15 @@ private:
                 return nullptr;
             }
 
-            if (peek().kind == TokenKind::DotDot) {
+            if (peek().kind == TokenKind::DotDot || peek().kind == TokenKind::DotDotEqual) {
+                const bool inclusive = (peek().kind == TokenKind::DotDotEqual);
                 const std::size_t rangeOffset = advance().offset;
                 auto endExpr = parseExpr();
                 if (!endExpr) {
                     return nullptr;
                 }
                 iterable = std::make_unique<RangeExpr>(
-                    std::move(iterable), std::move(endExpr), rangeOffset);
+                    std::move(iterable), std::move(endExpr), rangeOffset, inclusive);
             }
 
             auto body = parseBlock();
@@ -471,9 +505,71 @@ private:
         }
 
         while (!hasError()) {
+            // Level 4: membership check `lhs in start..end` / `lhs in start..=end` / `lhs in domain`.
+            if (peek().kind == TokenKind::KwIn && minPrecedence <= 4) {
+                const std::size_t inOffset = advance().offset;
+                auto domain = parseExpr(5);
+                if (!domain) {
+                    return nullptr;
+                }
+                if (peek().kind == TokenKind::DotDot || peek().kind == TokenKind::DotDotEqual) {
+                    const bool inclusive = (peek().kind == TokenKind::DotDotEqual);
+                    const std::size_t rangeOffset = advance().offset;
+                    auto endExpr = parseExpr(5);
+                    if (!endExpr) {
+                        return nullptr;
+                    }
+                    domain = std::make_unique<RangeExpr>(
+                        std::move(domain), std::move(endExpr), rangeOffset, inclusive);
+                }
+                lhs = std::make_unique<InExpr>(std::move(lhs), std::move(domain), inOffset);
+                continue;
+            }
+
             const auto info = getBinaryOpInfo(peek().kind);
             if (!info.has_value() || info->precedence < minPrecedence) {
                 break;
+            }
+
+            // Level 4: relational operators (<, <=, >, >=) support chaining (`0 <= x < 100`)
+            // without duplicating intermediate operands.
+            if (info->precedence == 4) {
+                const std::size_t firstOpOffset = advance().offset;
+                auto second = parseExpr(5);
+                if (!second) {
+                    return nullptr;
+                }
+
+                const auto nextInfo = getBinaryOpInfo(peek().kind);
+                if (nextInfo.has_value() && nextInfo->precedence == 4) {
+                    std::vector<std::unique_ptr<Expr>> operands;
+                    std::vector<BinaryOp> ops;
+                    operands.push_back(std::move(lhs));
+                    operands.push_back(std::move(second));
+                    ops.push_back(info->op);
+
+                    while (!hasError()) {
+                        const auto chainInfo = getBinaryOpInfo(peek().kind);
+                        if (!chainInfo.has_value() || chainInfo->precedence != 4) {
+                            break;
+                        }
+                        advance();
+                        auto nextOperand = parseExpr(5);
+                        if (!nextOperand) {
+                            return nullptr;
+                        }
+                        ops.push_back(chainInfo->op);
+                        operands.push_back(std::move(nextOperand));
+                    }
+
+                    lhs = std::make_unique<ChainedComparisonExpr>(
+                        std::move(operands), std::move(ops), firstOpOffset);
+                    continue;
+                }
+
+                lhs = std::make_unique<BinaryExpr>(
+                    info->op, std::move(lhs), std::move(second), firstOpOffset);
+                continue;
             }
 
             const std::size_t opOffset = advance().offset;

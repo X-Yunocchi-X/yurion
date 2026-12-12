@@ -65,6 +65,17 @@ enum class IncDecOp {
     PostDec,
 };
 
+enum class ContractClauseKind {
+    Requires,
+    Ensures,
+};
+
+enum class ContractStmtKind {
+    Prove,
+    Assert,
+    Trustme,
+};
+
 struct Expr {
     std::size_t offset = 0;
 
@@ -125,13 +136,39 @@ struct CallExpr final : Expr {
         : Expr(off), callee(fnName), args(std::move(arguments)), isArrowCall(arrowCall) {}
 };
 
-// Represents `start..end` inside a `for-in` iterable position.
+// Represents `start..end` (half-open) or `start..=end` (inclusive).
 struct RangeExpr final : Expr {
     std::unique_ptr<Expr> start;
     std::unique_ptr<Expr> end;
+    bool isInclusive = false;
 
-    RangeExpr(std::unique_ptr<Expr> s, std::unique_ptr<Expr> e, std::size_t off)
-        : Expr(off), start(std::move(s)), end(std::move(e)) {}
+    RangeExpr(std::unique_ptr<Expr> s,
+              std::unique_ptr<Expr> e,
+              std::size_t off,
+              bool inclusive = false)
+        : Expr(off), start(std::move(s)), end(std::move(e)), isInclusive(inclusive) {}
+};
+
+// Represents membership tests such as `x in 0..100` or `x in 0..=100`.
+// `domain` is kept as a general Expr so future non-range domains remain representable.
+struct InExpr final : Expr {
+    std::unique_ptr<Expr> value;
+    std::unique_ptr<Expr> domain;
+
+    InExpr(std::unique_ptr<Expr> val, std::unique_ptr<Expr> dom, std::size_t off)
+        : Expr(off), value(std::move(val)), domain(std::move(dom)) {}
+};
+
+// Represents chained relational comparisons such as `0 <= x < 100` without duplicating
+// intermediate operands, preserving single-evaluation and short-circuit semantics.
+struct ChainedComparisonExpr final : Expr {
+    std::vector<std::unique_ptr<Expr>> operands;
+    std::vector<BinaryOp> ops;
+
+    ChainedComparisonExpr(std::vector<std::unique_ptr<Expr>> opsOperands,
+                          std::vector<BinaryOp> operators,
+                          std::size_t off)
+        : Expr(off), operands(std::move(opsOperands)), ops(std::move(operators)) {}
 };
 
 struct BlockStmt;
@@ -268,6 +305,20 @@ struct CallStmt final : Stmt {
         : Stmt(off), call(std::move(c)) {}
 };
 
+struct ContractStmt final : Stmt {
+    ContractStmtKind kind;
+    std::unique_ptr<Expr> predicate;
+
+    ContractStmt(ContractStmtKind k, std::unique_ptr<Expr> pred, std::size_t off)
+        : Stmt(off), kind(k), predicate(std::move(pred)) {}
+};
+
+struct ContractClause {
+    ContractClauseKind kind;
+    std::unique_ptr<Expr> predicate;
+    std::size_t offset = 0;
+};
+
 struct Parameter {
     std::string_view name;
     std::string_view typeName;
@@ -282,6 +333,7 @@ struct FunctionDecl {
     std::vector<Parameter> params;
     std::string_view returnTypeName;
     std::size_t returnTypeOffset = 0;
+    std::vector<ContractClause> contracts;
     std::unique_ptr<BlockStmt> body;
     std::size_t offset = 0;
 };

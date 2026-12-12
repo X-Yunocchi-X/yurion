@@ -36,6 +36,7 @@ enum class BindingKind {
     Const,
     Param,
     LoopVar,
+    ReturnResult,
 };
 
 struct ExprType {
@@ -93,6 +94,10 @@ struct SemaResult {
     std::unordered_map<const ForInStmt*, SymbolId> loopVarSymbols;
     std::unordered_map<const CallExpr*, std::size_t> callTargets;
     std::unordered_map<const FunctionDecl*, std::size_t> functionIndices;
+    // Maps functions that declare `ensures` (with non-void return type) to the
+    // SymbolId of their special `result` binding.
+    // Note: Sema validates predicate types and scoping only; it does NOT prove contracts.
+    std::unordered_map<const FunctionDecl*, SymbolId> ensuresResultSymbols;
 
     bool ok() const {
         return errors.empty();

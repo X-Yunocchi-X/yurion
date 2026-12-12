@@ -42,6 +42,11 @@ TokenKind classifyIdentifier(std::string_view text) {
     if (text == "in") return TokenKind::KwIn;
     if (text == "true") return TokenKind::KwTrue;
     if (text == "false") return TokenKind::KwFalse;
+    if (text == "requires") return TokenKind::KwRequires;
+    if (text == "ensures") return TokenKind::KwEnsures;
+    if (text == "prove") return TokenKind::KwProve;
+    if (text == "assert") return TokenKind::KwAssert;
+    if (text == "trustme") return TokenKind::KwTrustme;
     return TokenKind::Identifier;
 }
 
@@ -269,8 +274,12 @@ private:
                 return;
 
             case '.':
-                result.tokens.push_back(
-                    makeToken(match('.') ? TokenKind::DotDot : TokenKind::Dot, start));
+                if (match('.')) {
+                    result.tokens.push_back(
+                        makeToken(match('=') ? TokenKind::DotDotEqual : TokenKind::DotDot, start));
+                } else {
+                    result.tokens.push_back(makeToken(TokenKind::Dot, start));
+                }
                 return;
 
             default:
@@ -305,6 +314,11 @@ std::string_view tokenKindName(TokenKind kind) {
         case TokenKind::KwIn: return "KwIn";
         case TokenKind::KwTrue: return "KwTrue";
         case TokenKind::KwFalse: return "KwFalse";
+        case TokenKind::KwRequires: return "KwRequires";
+        case TokenKind::KwEnsures: return "KwEnsures";
+        case TokenKind::KwProve: return "KwProve";
+        case TokenKind::KwAssert: return "KwAssert";
+        case TokenKind::KwTrustme: return "KwTrustme";
         case TokenKind::Identifier: return "Identifier";
         case TokenKind::IntegerLiteral: return "IntegerLiteral";
         case TokenKind::Plus: return "Plus";
@@ -351,6 +365,7 @@ std::string_view tokenKindName(TokenKind kind) {
         case TokenKind::Colon: return "Colon";
         case TokenKind::Dot: return "Dot";
         case TokenKind::DotDot: return "DotDot";
+        case TokenKind::DotDotEqual: return "DotDotEqual";
         case TokenKind::Arrow: return "Arrow";
         case TokenKind::EndOfFile: return "EndOfFile";
     }

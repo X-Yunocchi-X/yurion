@@ -536,6 +536,119 @@ void testDeepNestedCodeBlockReturnBoundaries() {
     CHECK(hasErrorContaining(badRes, "inconsistent return type"));
 }
 
+void testContractsValidCasesAndMetadata() {
+    const std::string source =
+        "code func square(x: i32) i32\n"
+        "    requires x in 0..100\n"
+        "    requires 0 <= x < 100\n"
+        "    ensures result in 0..=9801\n"
+        "    ensures result >= 0\n"
+        "{\n"
+        "    let y = x * x;\n"
+        "    prove y >= 0;\n"
+        "    return y;\n"
+        "}\n"
+        "\n"
+        "export func runSquare(x: i32) i32\n"
+        "    requires x in 0..100\n"
+        "    ensures result in 0..=9801\n"
+        "{\n"
+        "    var result = 0;\n"
+        "    code let cond = x in 0..100;\n"
+        "    assert cond;\n"
+        "    {\n"
+        "        let v = square(x);\n"
+        "        trustme 0 <= v <= 9801;\n"
+        "        result = v;\n"
+        "    }\n"
+        "    return result;\n"
+        "}\n";
+
+    const LexResult lexed = lex(source);
+    const ParseResult parsed = parse(lexed);
+    CHECK(parsed.ok());
+    const SemaResult sema = analyze(parsed);
+    CHECK(sema.ok());
+
+    if (parsed.ok() && sema.ok()) {
+        // Verify both functions recorded ensuresResultSymbols.
+        const auto& sqFn = parsed.program.functions[0];
+        const auto& runFn = parsed.program.functions[1];
+        CHECK(sema.ensuresResultSymbols.count(&sqFn) == 1);
+        CHECK(sema.ensuresResultSymbols.count(&runFn) == 1);
+        if (sema.ensuresResultSymbols.count(&sqFn) == 1) {
+            const SymbolInfo& sym = sema.symbols[sema.ensuresResultSymbols.at(&sqFn)];
+            CHECK(sym.name == "result" && sym.baseType == Type::I32 &&
+                  sym.bindingKind == BindingKind::ReturnResult &&
+                  sym.valueKind == ValueKind::Code);
+        }
+
+        // Verify `assert cond;` in normal function marks `cond` as materialized.
+        const auto* assertStmt =
+            dynamic_cast<const ContractStmt*>(runFn.body->statements[2].get());
+        CHECK(assertStmt != nullptr);
+        if (assertStmt) {
+            CHECK(sema.materializedExprs.count(assertStmt->predicate.get()) == 1);
+        }
+    }
+}
+
+void testContractsNegativeCases() {
+    // 1) Non-bool predicates in requires / ensures / prove / assert / trustme.
+    CHECK(!analyzeSource("func f(x: i32) i32 requires x { return x; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) i32 ensures result { return x; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) i32 { prove x; return x; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) i32 { assert x + 1; return x; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) i32 { trustme 1; return x; }").ok());
+
+    // 2) `result` is not visible in `requires`.
+    {
+        const SemaResult res =
+            analyzeSource("func f(x: i32) i32 requires result > 0 { return x; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "undeclared identifier 'result'"));
+    }
+
+    // 3) `result` is not available in `ensures` of a `void` function.
+    {
+        const SemaResult res = analyzeSource("func f(x: i32) void ensures result > 0 {}");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "undeclared identifier 'result'"));
+    }
+
+    // 4) Parameter named `result` conflicts with `ensures`.
+    {
+        const SemaResult res =
+            analyzeSource("func f(result: i32) i32 ensures result > 0 { return result; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "conflicts with return value 'result'"));
+    }
+
+    // 5) Function contracts cannot reference local variables declared inside body.
+    CHECK(!analyzeSource("func f(x: i32) i32 requires y > 0 { let y = x; return y; }").ok());
+
+    // 6) `code func` contract cannot call a normal function.
+    {
+        const SemaResult res = analyzeSource(
+            "func helper(x: i32) bool { return x > 0; }\n"
+            "code func f(x: i32) i32 requires helper(x) { return x; }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot call normal function"));
+    }
+
+    // 7) `in` range check type errors and unsupported non-range domain.
+    CHECK(!analyzeSource("func f(b: bool) bool { return b in 0..10; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) bool { return x in true..10; }").ok());
+    {
+        const SemaResult res = analyzeSource("func f(x: i32, s: i32) bool { return x in s; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "not supported yet"));
+    }
+
+    // 8) Chained comparison requires i32 operands.
+    CHECK(!analyzeSource("func f(x: i32) bool { return 0 <= true < x; }").ok());
+}
+
 }  // namespace
 
 int main() {
@@ -549,6 +662,8 @@ int main() {
     testCodeContextPropagationAndMaterialization();
     testCodeErrorsAndTemporaryLimits();
     testDeepNestedCodeBlockReturnBoundaries();
+    testContractsValidCasesAndMetadata();
+    testContractsNegativeCases();
 
     if (gFailures != 0) {
         std::cerr << "sema_tests failed with " << gFailures << " failure(s).\n";

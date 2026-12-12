@@ -22,6 +22,11 @@ enum class TokenKind {
     KwIn,
     KwTrue,
     KwFalse,
+    KwRequires,
+    KwEnsures,
+    KwProve,
+    KwAssert,
+    KwTrustme,
 
     // Identifiers and literals
     Identifier,
@@ -84,6 +89,7 @@ enum class TokenKind {
     Colon,
     Dot,
     DotDot,
+    DotDotEqual,
     Arrow,
 
     // Special
