@@ -92,7 +92,41 @@ set_target_properties(sema_tests PROPERTIES
 
 target_link_libraries(sema_tests PRIVATE yurion_sema)
 
+add_library(yurion_abstract_value STATIC src/abstract_value.cpp)
+
+set_target_properties(yurion_abstract_value PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_include_directories(yurion_abstract_value PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_include_directories(yurion_abstract_value SYSTEM PUBLIC
+    ${LLVM_INCLUDE_DIRS}
+)
+
+target_compile_options(yurion_abstract_value PUBLIC
+    ${LLVM_DEFINITIONS_LIST}
+)
+
+llvm_map_components_to_libnames(LLVM_SUPPORT_LIBS support)
+target_link_libraries(yurion_abstract_value PUBLIC ${LLVM_SUPPORT_LIBS})
+
+add_executable(abstract_value_tests tests/abstract_value_tests.cpp)
+
+set_target_properties(abstract_value_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(abstract_value_tests PRIVATE yurion_abstract_value)
+
 enable_testing()
 add_test(NAME yurion_lexer_tests COMMAND lexer_tests)
 add_test(NAME yurion_parser_tests COMMAND parser_tests)
 add_test(NAME yurion_sema_tests COMMAND sema_tests)
+add_test(NAME yurion_abstract_value_tests COMMAND abstract_value_tests)
