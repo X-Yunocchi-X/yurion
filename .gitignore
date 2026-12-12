@@ -1,0 +1,23 @@
+# Build outputs
+/build/
+/dist/
+
+# Temporary and backup files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+*.bak
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor and IDE local configuration
+.vscode/
+.idea/
+*.iml
+*.suo
+*.user
