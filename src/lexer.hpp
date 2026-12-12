@@ -11,6 +11,7 @@ enum class TokenKind {
     // Keywords
     KwFunc,
     KwExport,
+    KwCode,
     KwLet,
     KwVar,
     KwConst,
@@ -83,6 +84,7 @@ enum class TokenKind {
     Colon,
     Dot,
     DotDot,
+    Arrow,
 
     // Special
     EndOfFile,

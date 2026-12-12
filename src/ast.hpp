@@ -116,9 +116,13 @@ struct BinaryExpr final : Expr {
 struct CallExpr final : Expr {
     std::string_view callee;
     std::vector<std::unique_ptr<Expr>> args;
+    bool isArrowCall = false;
 
-    CallExpr(std::string_view fnName, std::vector<std::unique_ptr<Expr>> arguments, std::size_t off)
-        : Expr(off), callee(fnName), args(std::move(arguments)) {}
+    CallExpr(std::string_view fnName,
+             std::vector<std::unique_ptr<Expr>> arguments,
+             std::size_t off,
+             bool arrowCall = false)
+        : Expr(off), callee(fnName), args(std::move(arguments)), isArrowCall(arrowCall) {}
 };
 
 // Represents `start..end` inside a `for-in` iterable position.
@@ -128,6 +132,17 @@ struct RangeExpr final : Expr {
 
     RangeExpr(std::unique_ptr<Expr> s, std::unique_ptr<Expr> e, std::size_t off)
         : Expr(off), start(std::move(s)), end(std::move(e)) {}
+};
+
+struct BlockStmt;
+
+// Represents either standalone `code { ... }` or the shorthand `{ ... }`
+// initializer of `code let name = { ... };`.
+struct CodeBlockExpr final : Expr {
+    std::unique_ptr<BlockStmt> body;
+
+    CodeBlockExpr(std::unique_ptr<BlockStmt> blk, std::size_t off);
+    ~CodeBlockExpr() override;
 };
 
 struct Stmt {
@@ -149,6 +164,7 @@ struct BlockStmt final : Stmt {
 
 struct VarDeclStmt final : Stmt {
     VarDeclKind kind;
+    bool isCode = false;
     std::string_view name;
     // Empty when the type annotation is omitted and must be inferred.
     std::string_view typeName;
@@ -160,9 +176,11 @@ struct VarDeclStmt final : Stmt {
                 std::string_view type,
                 std::size_t typeOff,
                 std::unique_ptr<Expr> init,
-                std::size_t off)
+                std::size_t off,
+                bool codeBinding = false)
         : Stmt(off),
           kind(k),
+          isCode(codeBinding),
           name(varName),
           typeName(type),
           typeOffset(typeOff),
@@ -259,6 +277,7 @@ struct Parameter {
 
 struct FunctionDecl {
     bool isExported = false;
+    bool isCode = false;
     std::string_view name;
     std::vector<Parameter> params;
     std::string_view returnTypeName;
@@ -270,5 +289,10 @@ struct FunctionDecl {
 struct Program {
     std::vector<FunctionDecl> functions;
 };
+
+inline CodeBlockExpr::CodeBlockExpr(std::unique_ptr<BlockStmt> blk, std::size_t off)
+    : Expr(off), body(std::move(blk)) {}
+
+inline CodeBlockExpr::~CodeBlockExpr() = default;
 
 }  // namespace yurion

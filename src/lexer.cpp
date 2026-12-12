@@ -31,6 +31,7 @@ bool isAsciiWhitespace(unsigned char c) {
 TokenKind classifyIdentifier(std::string_view text) {
     if (text == "func") return TokenKind::KwFunc;
     if (text == "export") return TokenKind::KwExport;
+    if (text == "code") return TokenKind::KwCode;
     if (text == "let") return TokenKind::KwLet;
     if (text == "var") return TokenKind::KwVar;
     if (text == "const") return TokenKind::KwConst;
@@ -148,6 +149,8 @@ private:
                     result.tokens.push_back(makeToken(TokenKind::MinusMinus, start));
                 } else if (match('=')) {
                     result.tokens.push_back(makeToken(TokenKind::MinusEqual, start));
+                } else if (match('>')) {
+                    result.tokens.push_back(makeToken(TokenKind::Arrow, start));
                 } else {
                     result.tokens.push_back(makeToken(TokenKind::Minus, start));
                 }
@@ -291,6 +294,7 @@ std::string_view tokenKindName(TokenKind kind) {
     switch (kind) {
         case TokenKind::KwFunc: return "KwFunc";
         case TokenKind::KwExport: return "KwExport";
+        case TokenKind::KwCode: return "KwCode";
         case TokenKind::KwLet: return "KwLet";
         case TokenKind::KwVar: return "KwVar";
         case TokenKind::KwConst: return "KwConst";
@@ -347,6 +351,7 @@ std::string_view tokenKindName(TokenKind kind) {
         case TokenKind::Colon: return "Colon";
         case TokenKind::Dot: return "Dot";
         case TokenKind::DotDot: return "DotDot";
+        case TokenKind::Arrow: return "Arrow";
         case TokenKind::EndOfFile: return "EndOfFile";
     }
     return "Unknown";

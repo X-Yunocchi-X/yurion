@@ -220,6 +220,243 @@ void testFunctionChecksAndReturnPaths() {
     }
 }
 
+void testCodeCoreProgramAndMetadata() {
+    const std::string source =
+        "code func add(x: i32, y: i32) i32 {\n"
+        "    return x + y;\n"
+        "}\n"
+        "\n"
+        "code func square(x: i32) i32 {\n"
+        "    return x * x;\n"
+        "}\n"
+        "\n"
+        "code func transform(x: i32) i32 {\n"
+        "    return x\n"
+        "        -> add(10)\n"
+        "        -> square();\n"
+        "}\n"
+        "\n"
+        "export func calculate(x: i32) i32 {\n"
+        "    code let task = {\n"
+        "        let a = transform(x);\n"
+        "        let b = a + 10;\n"
+        "        return b * 2;\n"
+        "    };\n"
+        "\n"
+        "    return task;\n"
+        "}\n";
+
+    const LexResult lexed = lex(source);
+    const ParseResult parsed = parse(lexed);
+    CHECK(parsed.ok());
+    const SemaResult sema = analyze(parsed);
+    CHECK(sema.ok());
+
+    if (parsed.ok() && sema.ok()) {
+        // Verify function metadata.
+        CHECK(sema.functions.size() == 4);
+        CHECK(sema.functions[0].isCode && !sema.functions[0].isExported);
+        CHECK(!sema.functions[3].isCode && sema.functions[3].isExported);
+
+        // Verify `task` is a Code<i32> binding, and `return task;` materializes it.
+        const auto& calcStmts = parsed.program.functions[3].body->statements;
+        const auto* taskDecl = dynamic_cast<const VarDeclStmt*>(calcStmts[0].get());
+        CHECK(taskDecl != nullptr);
+        if (taskDecl) {
+            const auto symIt = sema.varDeclSymbols.find(taskDecl);
+            CHECK(symIt != sema.varDeclSymbols.end());
+            if (symIt != sema.varDeclSymbols.end()) {
+                const SymbolInfo& sym = sema.symbols[symIt->second];
+                CHECK(sym.baseType == Type::I32);
+                CHECK(sym.valueKind == ValueKind::Code);
+            }
+            const auto* codeBlk = dynamic_cast<const CodeBlockExpr*>(taskDecl->initializer.get());
+            CHECK(codeBlk != nullptr);
+            if (codeBlk) {
+                const auto blkRetIt = sema.codeBlockReturnTypes.find(codeBlk);
+                CHECK(blkRetIt != sema.codeBlockReturnTypes.end() && blkRetIt->second == Type::I32);
+            }
+        }
+
+        const auto* retTask = dynamic_cast<const ReturnStmt*>(calcStmts[1].get());
+        CHECK(retTask != nullptr && retTask->value != nullptr);
+        if (retTask && retTask->value) {
+            CHECK(sema.materializedExprs.count(retTask->value.get()) == 1);
+        }
+    }
+}
+
+void testCodeContextPropagationAndMaterialization() {
+    const std::string source =
+        "code func square(x: i32) i32 { return x * x; }\n"
+        "func calculate(x: i32) i32 {\n"
+        "    code let a = square(x);\n"
+        "    code let b = a + 20;\n"
+        "    let c = b;\n"
+        "    let d = a + 10;\n"
+        "    code let flag = {\n"
+        "        if x > 0 {\n"
+        "            return true;\n"
+        "        }\n"
+        "        return false;\n"
+        "    };\n"
+        "    if flag {\n"
+        "        return c + d;\n"
+        "    }\n"
+        "    return code { return c * 2; };\n"
+        "}\n";
+
+    const LexResult lexed = lex(source);
+    const ParseResult parsed = parse(lexed);
+    CHECK(parsed.ok());
+    const SemaResult sema = analyze(parsed);
+    CHECK(sema.ok());
+
+    if (parsed.ok() && sema.ok()) {
+        const auto& stmts = parsed.program.functions[1].body->statements;
+        // `let d = a + 10;` -> `a` is materialized, while `a + 10` stays Normal/Value.
+        const auto* dDecl = dynamic_cast<const VarDeclStmt*>(stmts[3].get());
+        const auto* addExpr =
+            dDecl ? dynamic_cast<const BinaryExpr*>(dDecl->initializer.get()) : nullptr;
+        CHECK(addExpr != nullptr);
+        if (addExpr) {
+            CHECK(sema.exprContexts.at(addExpr) == EvalContext::Normal);
+            CHECK(sema.exprTypes.at(addExpr) == (ExprType{Type::I32, ValueKind::Value}));
+            CHECK(sema.materializedExprs.count(addExpr->left.get()) == 1);
+            CHECK(sema.materializedExprs.count(addExpr->right.get()) == 0);
+        }
+
+        // `code let flag = { ... }` infers Code<bool>.
+        const auto* flagDecl = dynamic_cast<const VarDeclStmt*>(stmts[4].get());
+        CHECK(flagDecl != nullptr);
+        if (flagDecl) {
+            const SymbolInfo& sym = sema.symbols[sema.varDeclSymbols.at(flagDecl)];
+            CHECK(sym.baseType == Type::Bool && sym.valueKind == ValueKind::Code);
+        }
+    }
+}
+
+void testCodeErrorsAndTemporaryLimits() {
+    // 1) Direct export of code function is forbidden.
+    {
+        const SemaResult res = analyzeSource("export code func f(x: i32) i32 { return x; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot directly export"));
+    }
+
+    // 2) Code<void> is not supported (both code func and code block).
+    {
+        const SemaResult res = analyzeSource("code func f() void { return; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "Code<void>"));
+    }
+    {
+        const SemaResult res = analyzeSource("func f() i32 { code let x = { return; }; return 0; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "Code<void>"));
+    }
+
+    // 3) Code calling normal function is forbidden in all Code contexts.
+    {
+        const SemaResult res = analyzeSource(
+            "func normal(x: i32) i32 { return x; }\n"
+            "code func bad(x: i32) i32 { return normal(x); }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot call normal function"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "func normal(x: i32) i32 { return x; }\n"
+            "func f(x: i32) i32 { code let a = normal(x); return a; }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot call normal function"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "func normal(x: i32) i32 { return x; }\n"
+            "func f(x: i32) i32 { return code { return normal(x); }; }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot call normal function"));
+    }
+
+    // 4) Inconsistent return types or missing return path in Code Block.
+    {
+        const SemaResult res = analyzeSource(
+            "func f(c: bool) i32 {\n"
+            "    code let t = {\n"
+            "        if c { return 1; } else { return true; }\n"
+            "    };\n"
+            "    return t;\n"
+            "}\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "inconsistent return type"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "func f(c: bool) i32 {\n"
+            "    code let t = { if c { return 1; } };\n"
+            "    return t;\n"
+            "}\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "does not return a value on all control paths"));
+    }
+
+    // 5) Arrow call argument count and type checking.
+    {
+        const SemaResult res = analyzeSource(
+            "code func add(a: i32, b: i32) i32 { return a + b; }\n"
+            "func f(x: i32) i32 { return x -> add(); }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "expects 2 argument(s), got 1"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "code func add(a: i32, b: i32) i32 { return a + b; }\n"
+            "func f() i32 { return true -> add(1); }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "expects 'i32', got 'bool'"));
+    }
+
+    // 6) Temporary capture restriction: outer mutable `var` cannot be captured in Code.
+    {
+        const SemaResult res = analyzeSource(
+            "func f() i32 {\n"
+            "    var m = 1;\n"
+            "    code let t = m + 2;\n"
+            "    return t;\n"
+            "}\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "capturing outer mutable variable"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "func f() i32 {\n"
+            "    var m = 1;\n"
+            "    return code { m = 2; return 0; };\n"
+            "}\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "modifying outer variable"));
+    }
+
+    // 7) Code recursion (direct and mutual) is rejected in this phase.
+    {
+        const SemaResult res = analyzeSource(
+            "code func rec(n: i32) i32 {\n"
+            "    if n <= 0 { return 0; }\n"
+            "    return rec(n - 1);\n"
+            "}\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "recursion in 'code' function"));
+    }
+    {
+        const SemaResult res = analyzeSource(
+            "code func ping(n: i32) i32 { return pong(n); }\n"
+            "code func pong(n: i32) i32 { return ping(n); }\n");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "recursion in 'code' function"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -229,6 +466,9 @@ int main() {
     testImmutabilityScopesAndRedeclaration();
     testTypeChecksAndUnsupportedFeatures();
     testFunctionChecksAndReturnPaths();
+    testCodeCoreProgramAndMetadata();
+    testCodeContextPropagationAndMaterialization();
+    testCodeErrorsAndTemporaryLimits();
 
     if (gFailures != 0) {
         std::cerr << "sema_tests failed with " << gFailures << " failure(s).\n";

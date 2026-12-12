@@ -131,6 +131,14 @@ private:
             fn.isExported = true;
         }
 
+        if (match(TokenKind::KwCode)) {
+            fn.isCode = true;
+            if (peek().kind == TokenKind::KwExport) {
+                setError("invalid modifier combination: 'export' cannot follow 'code'", peek().offset);
+                return std::nullopt;
+            }
+        }
+
         if (!expect(TokenKind::KwFunc, "expected 'func' keyword")) {
             return std::nullopt;
         }
@@ -217,12 +225,14 @@ private:
         switch (peek().kind) {
             case TokenKind::LBrace:
                 return parseBlock();
+            case TokenKind::KwCode:
+                return parseCodeStmt();
             case TokenKind::KwLet:
-                return parseVarDecl(VarDeclKind::Let);
+                return parseVarDecl(VarDeclKind::Let, false, peek().offset);
             case TokenKind::KwVar:
-                return parseVarDecl(VarDeclKind::Var);
+                return parseVarDecl(VarDeclKind::Var, false, peek().offset);
             case TokenKind::KwConst:
-                return parseVarDecl(VarDeclKind::Const);
+                return parseVarDecl(VarDeclKind::Const, false, peek().offset);
             case TokenKind::KwReturn:
                 return parseReturnStmt();
             case TokenKind::KwIf:
@@ -237,8 +247,26 @@ private:
         }
     }
 
-    std::unique_ptr<Stmt> parseVarDecl(VarDeclKind kind) {
-        const std::size_t startOffset = advance().offset;
+    std::unique_ptr<Stmt> parseCodeStmt() {
+        const std::size_t codeOffset = advance().offset;  // consume `code`
+
+        if (peek().kind == TokenKind::KwLet) {
+            return parseVarDecl(VarDeclKind::Let, true, codeOffset);
+        }
+        if (peek().kind == TokenKind::KwVar) {
+            setError("'code var' is not supported", peek().offset);
+            return nullptr;
+        }
+        if (peek().kind == TokenKind::KwConst) {
+            setError("'code const' is not supported", peek().offset);
+            return nullptr;
+        }
+        setError("expected 'let' after 'code' in statement", peek().offset);
+        return nullptr;
+    }
+
+    std::unique_ptr<Stmt> parseVarDecl(VarDeclKind kind, bool isCode, std::size_t startOffset) {
+        advance();  // consume `let` / `var` / `const`
 
         const Token* nameTok = expect(TokenKind::Identifier, "expected variable name");
         if (!nameTok) {
@@ -260,9 +288,19 @@ private:
             return nullptr;
         }
 
-        auto init = parseExpr();
-        if (!init) {
-            return nullptr;
+        std::unique_ptr<Expr> init;
+        if (isCode && peek().kind == TokenKind::LBrace) {
+            const std::size_t blockOffset = peek().offset;
+            auto block = parseBlock();
+            if (!block) {
+                return nullptr;
+            }
+            init = std::make_unique<CodeBlockExpr>(std::move(block), blockOffset);
+        } else {
+            init = parseExpr();
+            if (!init) {
+                return nullptr;
+            }
         }
 
         if (!expect(TokenKind::Semicolon, "expected ';' after variable declaration")) {
@@ -270,7 +308,7 @@ private:
         }
 
         return std::make_unique<VarDeclStmt>(
-            kind, nameTok->lexeme, typeName, typeOffset, std::move(init), startOffset);
+            kind, nameTok->lexeme, typeName, typeOffset, std::move(init), startOffset, isCode);
     }
 
     std::unique_ptr<Stmt> parseReturnStmt() {
@@ -379,12 +417,18 @@ private:
     std::unique_ptr<Stmt> parseIdentifierStmt() {
         const TokenKind nextKind = peek(1).kind;
 
-        if (nextKind == TokenKind::LParen) {
+        if (nextKind == TokenKind::LParen || nextKind == TokenKind::Arrow) {
             const std::size_t startOffset = peek().offset;
-            auto call = parseCallExpr();
-            if (!call) {
+            auto expr = parsePostfix();
+            if (!expr) {
                 return nullptr;
             }
+            auto* rawCall = dynamic_cast<CallExpr*>(expr.get());
+            if (!rawCall) {
+                setError("expected function call statement", startOffset);
+                return nullptr;
+            }
+            std::unique_ptr<CallExpr> call(static_cast<CallExpr*>(expr.release()));
             if (!expect(TokenKind::Semicolon, "expected ';' after function call")) {
                 return nullptr;
             }
@@ -472,8 +516,29 @@ private:
                                : nullptr;
             }
             default:
-                return parsePrimary();
+                return parsePostfix();
         }
+    }
+
+    std::unique_ptr<Expr> parsePostfix() {
+        auto expr = parsePrimary();
+        if (!expr) {
+            return nullptr;
+        }
+
+        while (!hasError() && match(TokenKind::Arrow)) {
+            const Token* calleeTok =
+                expect(TokenKind::Identifier, "expected function name after '->'");
+            if (!calleeTok) {
+                return nullptr;
+            }
+            expr = parseCallArgs(*calleeTok, std::move(expr));
+            if (!expr) {
+                return nullptr;
+            }
+        }
+
+        return expr;
     }
 
     std::unique_ptr<Expr> parsePrimary() {
@@ -491,9 +556,19 @@ private:
                 advance();
                 return std::make_unique<BoolExpr>(false, tok.offset);
 
+            case TokenKind::KwCode: {
+                const std::size_t codeOffset = advance().offset;
+                auto body = parseBlock();
+                if (!body) {
+                    return nullptr;
+                }
+                return std::make_unique<CodeBlockExpr>(std::move(body), codeOffset);
+            }
+
             case TokenKind::Identifier:
                 if (peek(1).kind == TokenKind::LParen) {
-                    return parseCallExpr();
+                    const Token& calleeTok = advance();
+                    return parseCallArgs(calleeTok, nullptr);
                 }
                 advance();
                 return std::make_unique<NameExpr>(tok.lexeme, tok.offset);
@@ -516,13 +591,18 @@ private:
         }
     }
 
-    std::unique_ptr<CallExpr> parseCallExpr() {
-        const Token& calleeTok = advance();  // Identifier
+    std::unique_ptr<CallExpr> parseCallArgs(const Token& calleeTok,
+                                            std::unique_ptr<Expr> firstArg) {
         if (!expect(TokenKind::LParen, "expected '(' in function call")) {
             return nullptr;
         }
 
+        const bool isArrowCall = (firstArg != nullptr);
         std::vector<std::unique_ptr<Expr>> args;
+        if (firstArg) {
+            args.push_back(std::move(firstArg));
+        }
+
         if (peek().kind != TokenKind::RParen) {
             while (!hasError()) {
                 auto arg = parseExpr();
@@ -541,7 +621,8 @@ private:
             return nullptr;
         }
 
-        return std::make_unique<CallExpr>(calleeTok.lexeme, std::move(args), calleeTok.offset);
+        return std::make_unique<CallExpr>(
+            calleeTok.lexeme, std::move(args), calleeTok.offset, isArrowCall);
     }
 
     const std::vector<Token>& tokens_;

@@ -94,13 +94,14 @@ void testAddFunction() {
 
 void testKeywordsAndIdentifiers() {
     const std::string source =
-        "func export let var const return if else for in true false "
-        "fn mut while i32 usize isize void Func VAR True func1 letter variable _x_9";
+        "func export code let var const return if else for in true false "
+        "fn mut while code1 i32 usize isize void Func VAR True func1 letter variable _x_9";
 
     const LexResult result = yurion::lex(source);
     checkTokens(__LINE__, result, {
         {TokenKind::KwFunc, "func"},
         {TokenKind::KwExport, "export"},
+        {TokenKind::KwCode, "code"},
         {TokenKind::KwLet, "let"},
         {TokenKind::KwVar, "var"},
         {TokenKind::KwConst, "const"},
@@ -114,6 +115,7 @@ void testKeywordsAndIdentifiers() {
         {TokenKind::Identifier, "fn"},
         {TokenKind::Identifier, "mut"},
         {TokenKind::Identifier, "while"},
+        {TokenKind::Identifier, "code1"},
         {TokenKind::Identifier, "i32"},
         {TokenKind::Identifier, "usize"},
         {TokenKind::Identifier, "isize"},
@@ -205,19 +207,21 @@ void testOperatorsAndLongestMatch() {
 void testOperatorBoundariesAndNonComments() {
     // Verify:
     // - `...` -> DotDot + Dot
-    // - `->`  -> Minus + Greater (no Arrow token)
+    // - `->`  -> Arrow (and `-`, `--`, `-=` remain distinct)
     // - `/*`  -> Slash + Star (multi-line comments are not supported)
     // - `<<==` -> LessLessEqual + Equal
     // - `>>==` -> GreaterGreaterEqual + Equal
     // - `a++++` -> Identifier + PlusPlus + PlusPlus (lexical validity only)
-    const std::string source = "... -> /* <<== >>== a++++";
+    const std::string source = "... -> - -- -= /* <<== >>== a++++";
 
     const LexResult result = yurion::lex(source);
     checkTokens(__LINE__, result, {
         {TokenKind::DotDot, ".."},
         {TokenKind::Dot, "."},
+        {TokenKind::Arrow, "->"},
         {TokenKind::Minus, "-"},
-        {TokenKind::Greater, ">"},
+        {TokenKind::MinusMinus, "--"},
+        {TokenKind::MinusEqual, "-="},
         {TokenKind::Slash, "/"},
         {TokenKind::Star, "*"},
         {TokenKind::LessLessEqual, "<<="},

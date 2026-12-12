@@ -243,11 +243,117 @@ void testSyntaxErrors() {
         "func f() void { if true return; }",    // missing '{'
         "func f(a: i32",                        // unexpected EOF
         "func f() void { let x = @; }",         // lexical error must stop parser
+        "code export func f() i32 { return 1; }",
+        "func f() void { code var x = 1; }",
+        "func f() void { code const X = 1; }",
+        "func f(x: i32) i32 { return x -> add; }",
+        "func f(x: i32) i32 { return x -> 123; }",
+        "func f(x: i32) i32 { return x -> (add)(); }",
     };
 
     for (const auto& src : invalidPrograms) {
         const ParseResult res = parseSource(src);
         CHECK(!res.ok());
+    }
+}
+
+void testCodeAndArrowCallParsing() {
+    // 1) code func, code let shorthand block, standalone code block, arrow call chaining
+    {
+        const std::string source =
+            "code func add(x: i32, y: i32) i32 { return x + y; }\n"
+            "code func square(x: i32) i32 { return x * x; }\n"
+            "code func transform(x: i32) i32 {\n"
+            "    return x -> add(10) -> square();\n"
+            "}\n"
+            "export func calculate(x: i32) i32 {\n"
+            "    code let task = {\n"
+            "        let a = transform(x);\n"
+            "        return a + 1;\n"
+            "    };\n"
+            "    return code { return task + 2; };\n"
+            "}\n";
+
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        CHECK(res.program.functions.size() == 4);
+        if (res.ok() && res.program.functions.size() == 4) {
+            CHECK(res.program.functions[0].isCode);
+            CHECK(!res.program.functions[3].isCode);
+            CHECK(res.program.functions[3].isExported);
+
+            // Verify `x -> add(10) -> square()` parses as `square(add(x, 10))`.
+            const auto* retTransform = dynamic_cast<const ReturnStmt*>(
+                res.program.functions[2].body->statements[0].get());
+            const auto* outerCall =
+                retTransform ? dynamic_cast<const CallExpr*>(retTransform->value.get()) : nullptr;
+            CHECK(outerCall != nullptr && outerCall->callee == "square" &&
+                  outerCall->isArrowCall && outerCall->args.size() == 1);
+            const auto* innerCall =
+                (outerCall && outerCall->args.size() == 1)
+                    ? dynamic_cast<const CallExpr*>(outerCall->args[0].get())
+                    : nullptr;
+            CHECK(innerCall != nullptr && innerCall->callee == "add" &&
+                  innerCall->isArrowCall && innerCall->args.size() == 2);
+
+            // Verify `code let task = { ... };` has CodeBlockExpr initializer.
+            const auto* taskDecl = dynamic_cast<const VarDeclStmt*>(
+                res.program.functions[3].body->statements[0].get());
+            CHECK(taskDecl != nullptr && taskDecl->isCode);
+            CHECK(taskDecl && dynamic_cast<const CodeBlockExpr*>(taskDecl->initializer.get()) != nullptr);
+
+            // Verify standalone `code { ... }`.
+            const auto* retCalc = dynamic_cast<const ReturnStmt*>(
+                res.program.functions[3].body->statements[1].get());
+            CHECK(retCalc && dynamic_cast<const CodeBlockExpr*>(retCalc->value.get()) != nullptr);
+        }
+    }
+
+    // 2) Arrow precedence: `a + b -> square()` parses as `a + square(b)`.
+    {
+        const std::string source = "func f(a: i32, b: i32) i32 { return a + b -> square(); }";
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto* ret =
+                dynamic_cast<const ReturnStmt*>(res.program.functions[0].body->statements[0].get());
+            const auto* add = ret ? dynamic_cast<const BinaryExpr*>(ret->value.get()) : nullptr;
+            CHECK(add != nullptr && add->op == BinaryOp::Add);
+            const auto* rhsCall =
+                add ? dynamic_cast<const CallExpr*>(add->right.get()) : nullptr;
+            CHECK(rhsCall != nullptr && rhsCall->callee == "square" && rhsCall->args.size() == 1);
+        }
+    }
+
+    // 3) Parenthesized arrow: `(a + b) -> square()` parses as `square(a + b)`.
+    {
+        const std::string source = "func f(a: i32, b: i32) i32 { return (a + b) -> square(); }";
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto* ret =
+                dynamic_cast<const ReturnStmt*>(res.program.functions[0].body->statements[0].get());
+            const auto* call = ret ? dynamic_cast<const CallExpr*>(ret->value.get()) : nullptr;
+            CHECK(call != nullptr && call->callee == "square" && call->args.size() == 1);
+            const auto* argAdd =
+                (call && call->args.size() == 1)
+                    ? dynamic_cast<const BinaryExpr*>(call->args[0].get())
+                    : nullptr;
+            CHECK(argAdd != nullptr && argAdd->op == BinaryOp::Add);
+        }
+    }
+
+    // 4) Standalone arrow call statement: `x -> notify();`.
+    {
+        const std::string source = "func f(x: i32) void { x -> notify(); }";
+        const ParseResult res = parseSource(source);
+        CHECK(res.ok());
+        if (res.ok()) {
+            const auto* callStmt =
+                dynamic_cast<const CallStmt*>(res.program.functions[0].body->statements[0].get());
+            CHECK(callStmt != nullptr && callStmt->call->callee == "notify" &&
+                  callStmt->call->args.size() == 1 && callStmt->call->isArrowCall);
+        }
     }
 }
 
@@ -259,6 +365,7 @@ int main() {
     testDeclarationsAssignmentsAndControlFlow();
     testUnifiedForLoops();
     testSyntaxErrors();
+    testCodeAndArrowCallParsing();
 
     if (gFailures != 0) {
         std::cerr << "parser_tests failed with " << gFailures << " failure(s).\n";

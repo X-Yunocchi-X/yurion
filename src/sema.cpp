@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -15,22 +17,11 @@ namespace {
 constexpr std::uint64_t kMaxI32Magnitude = 2147483647ULL;
 constexpr std::uint64_t kMinI32Magnitude = 2147483648ULL;
 
-enum class BindingKind {
-    Let,
-    Var,
-    Const,
-    Param,
-    LoopVar,
-};
-
-struct Symbol {
-    Type type = Type::Error;
-    BindingKind kind = BindingKind::Let;
-};
-
-struct FunctionSignature {
-    std::vector<Type> paramTypes;
-    Type returnType = Type::Error;
+struct ReturnFrame {
+    bool isCodeBlock = false;
+    Type expectedReturnType = Type::Error;
+    bool hasInferredType = false;
+    std::size_t offset = 0;
 };
 
 bool isPlannedUnsupportedType(std::string_view name) {
@@ -56,6 +47,16 @@ bool parseDecimalMagnitude(std::string_view raw, std::uint64_t limit, std::uint6
     return true;
 }
 
+std::int32_t magnitudeToI32(std::uint64_t magnitude, bool isNegated) {
+    if (!isNegated) {
+        return static_cast<std::int32_t>(magnitude);
+    }
+    if (magnitude == kMinI32Magnitude) {
+        return std::numeric_limits<std::int32_t>::min();
+    }
+    return -static_cast<std::int32_t>(magnitude);
+}
+
 class SemanticAnalyzer {
 public:
     SemaResult run(const Program& program) {
@@ -63,12 +64,25 @@ public:
         for (const FunctionDecl& fn : program.functions) {
             analyzeFunctionBody(fn);
         }
+        checkCodeFunctionRecursion(program);
         return std::move(result_);
     }
 
 private:
     void addError(std::string message, std::size_t offset) {
         result_.errors.push_back(SemaError{std::move(message), offset});
+    }
+
+    EvalContext currentContext() const {
+        return contextStack_.empty() ? EvalContext::Normal : contextStack_.back();
+    }
+
+    bool inCodeContext() const {
+        return currentContext() == EvalContext::Code;
+    }
+
+    std::size_t currentScopeDepth() const {
+        return scopes_.size();
     }
 
     Type resolveType(std::string_view name, std::size_t offset) {
@@ -91,29 +105,81 @@ private:
         scopes_.pop_back();
     }
 
-    const Symbol* lookupSymbol(std::string_view name) const {
+    std::optional<SymbolId> lookupSymbolId(std::string_view name) const {
         for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
             const auto found = it->find(name);
             if (found != it->end()) {
-                return &found->second;
+                return found->second;
             }
         }
-        return nullptr;
+        return std::nullopt;
     }
 
-    bool declareInCurrentScope(std::string_view name, Symbol sym, std::size_t offset) {
+    SymbolId createSymbol(std::string_view name,
+                          Type baseType,
+                          ValueKind valueKind,
+                          BindingKind bindingKind,
+                          std::optional<std::int32_t> constInt = std::nullopt,
+                          std::optional<bool> constBool = std::nullopt) {
+        const SymbolId id = result_.symbols.size();
+        result_.symbols.push_back(SymbolInfo{
+            id,
+            name,
+            baseType,
+            valueKind,
+            bindingKind,
+            currentScopeDepth(),
+            constInt,
+            constBool,
+        });
+        return id;
+    }
+
+    std::optional<SymbolId> declareInCurrentScope(std::string_view name,
+                                                  Type baseType,
+                                                  ValueKind valueKind,
+                                                  BindingKind bindingKind,
+                                                  std::size_t offset,
+                                                  std::optional<std::int32_t> constInt = std::nullopt,
+                                                  std::optional<bool> constBool = std::nullopt) {
         auto& current = scopes_.back();
         if (current.find(name) != current.end()) {
             addError("duplicate declaration of '" + std::string(name) + "' in the same scope", offset);
-            return false;
+            return std::nullopt;
         }
-        current.emplace(name, sym);
-        return true;
+        const SymbolId id =
+            createSymbol(name, baseType, valueKind, bindingKind, constInt, constBool);
+        current.emplace(name, id);
+        return id;
+    }
+
+    void markMaterializedIfCode(const Expr& expr, ExprType type) {
+        if (!inCodeContext() && type.kind == ValueKind::Code) {
+            result_.materializedExprs.insert(&expr);
+        }
+    }
+
+    ExprType recordExpr(const Expr& expr, ExprType type) {
+        result_.exprTypes[&expr] = type;
+        result_.exprContexts[&expr] = currentContext();
+        return type;
     }
 
     void collectFunctionSignatures(const Program& program) {
         for (const FunctionDecl& fn : program.functions) {
-            const Type retType = resolveType(fn.returnTypeName, fn.returnTypeOffset);
+            if (fn.isExported && fn.isCode) {
+                addError("cannot directly export 'code' function '" + std::string(fn.name) +
+                             "'; expose it through a normal 'export func'",
+                         fn.offset);
+            }
+
+            Type retType = resolveType(fn.returnTypeName, fn.returnTypeOffset);
+            if (fn.isCode && retType == Type::Void) {
+                addError("'code' function '" + std::string(fn.name) +
+                             "' cannot return 'void'; Code<void> is not supported",
+                         fn.returnTypeOffset);
+                retType = Type::Error;
+            }
 
             std::vector<Type> paramTypes;
             paramTypes.reserve(fn.params.size());
@@ -133,31 +199,58 @@ private:
                 paramTypes.push_back(pType);
             }
 
-            if (functions_.find(fn.name) != functions_.end()) {
+            if (functionNameToIndex_.find(fn.name) != functionNameToIndex_.end()) {
                 addError("duplicate function declaration '" + std::string(fn.name) + "'", fn.offset);
                 continue;
             }
 
-            functions_.emplace(fn.name, FunctionSignature{std::move(paramTypes), retType});
+            const std::size_t fnIndex = result_.functions.size();
+            functionNameToIndex_.emplace(fn.name, fnIndex);
+            result_.functionIndices[&fn] = fnIndex;
+            result_.functions.push_back(FunctionInfo{
+                fnIndex,
+                fn.name,
+                fn.isExported,
+                fn.isCode,
+                std::move(paramTypes),
+                {},
+                retType,
+            });
+            codeCallGraph_.emplace_back();
         }
     }
 
     void analyzeFunctionBody(const FunctionDecl& fn) {
-        const auto sigIt = functions_.find(fn.name);
-        currentReturnType_ =
-            sigIt != functions_.end() ? sigIt->second.returnType : Type::Error;
+        const auto idxIt = result_.functionIndices.find(&fn);
+        const bool hasSig = (idxIt != result_.functionIndices.end());
+        const std::size_t fnIndex = hasSig ? idxIt->second : 0;
+        const Type retType = hasSig ? result_.functions[fnIndex].returnType : Type::Error;
+
+        currentFunctionIndex_ = hasSig ? std::optional<std::size_t>(fnIndex) : std::nullopt;
+        currentFunctionIsCode_ = fn.isCode;
+
+        contextStack_.push_back(fn.isCode ? EvalContext::Code : EvalContext::Normal);
+        returnFrames_.push_back(ReturnFrame{false, retType, true, fn.offset});
 
         // Function parameters and the outermost function body share a single scope.
         pushScope();
+        if (fn.isCode) {
+            codeBaseScopeDepths_.push_back(currentScopeDepth());
+        }
 
         for (std::size_t i = 0; i < fn.params.size(); ++i) {
             const Parameter& param = fn.params[i];
-            const Type pType = (sigIt != functions_.end() && i < sigIt->second.paramTypes.size())
-                                   ? sigIt->second.paramTypes[i]
+            const Type pType = (hasSig && i < result_.functions[fnIndex].paramTypes.size())
+                                   ? result_.functions[fnIndex].paramTypes[i]
                                    : Type::Error;
             auto& topScope = scopes_.back();
             if (topScope.find(param.name) == topScope.end()) {
-                topScope.emplace(param.name, Symbol{pType, BindingKind::Param});
+                const SymbolId symId =
+                    createSymbol(param.name, pType, ValueKind::Value, BindingKind::Param);
+                topScope.emplace(param.name, symId);
+                if (hasSig) {
+                    result_.functions[fnIndex].paramSymbols.push_back(symId);
+                }
             }
         }
 
@@ -166,7 +259,7 @@ private:
                 analyzeStmt(*stmt);
             }
 
-            if (currentReturnType_ != Type::Void && currentReturnType_ != Type::Error) {
+            if (retType != Type::Void && retType != Type::Error) {
                 if (!guaranteedReturns(*fn.body)) {
                     addError("non-void function '" + std::string(fn.name) +
                                  "' does not return a value on all control paths",
@@ -175,7 +268,14 @@ private:
             }
         }
 
+        if (fn.isCode) {
+            codeBaseScopeDepths_.pop_back();
+        }
         popScope();
+        returnFrames_.pop_back();
+        contextStack_.pop_back();
+        currentFunctionIndex_ = std::nullopt;
+        currentFunctionIsCode_ = false;
     }
 
     void analyzeBlockInNewScope(const BlockStmt& block) {
@@ -224,7 +324,8 @@ private:
             return;
         }
         if (const auto* callStmt = dynamic_cast<const CallStmt*>(&stmt)) {
-            (void)analyzeCallExpr(*callStmt->call);
+            const ExprType callType = analyzeCallExpr(*callStmt->call);
+            markMaterializedIfCode(*callStmt->call, callType);
             return;
         }
     }
@@ -232,11 +333,29 @@ private:
     void analyzeVarDecl(const VarDeclStmt& decl) {
         // Analyze initializer BEFORE declaring `decl.name` in the current scope so
         // `let x = x;` resolves to an outer binding (or errors if none exists).
-        Type initType = Type::Error;
+        ExprType initType{Type::Error, ValueKind::Value};
+        std::optional<std::int32_t> constInt;
+        std::optional<bool> constBool;
+
         if (decl.kind == VarDeclKind::Const) {
-            initType = analyzeConstInitializer(*decl.initializer);
+            const Type cType = analyzeConstInitializer(*decl.initializer, constInt, constBool);
+            initType = ExprType{cType, ValueKind::Value};
+        } else if (decl.isCode) {
+            contextStack_.push_back(EvalContext::Code);
+            // Temporary capture boundary for `code let` initializer in an outer scope.
+            const bool pushedCaptureFence =
+                codeBaseScopeDepths_.empty() || codeBaseScopeDepths_.back() < currentScopeDepth();
+            if (pushedCaptureFence) {
+                codeBaseScopeDepths_.push_back(currentScopeDepth() + 1);
+            }
+            initType = analyzeExpr(*decl.initializer);
+            if (pushedCaptureFence) {
+                codeBaseScopeDepths_.pop_back();
+            }
+            contextStack_.pop_back();
         } else {
             initType = analyzeExpr(*decl.initializer);
+            markMaterializedIfCode(*decl.initializer, initType);
         }
 
         Type declaredType = Type::Error;
@@ -249,22 +368,23 @@ private:
             }
         }
 
-        Type finalType = Type::Error;
+        Type finalBaseType = Type::Error;
         if (!decl.typeName.empty()) {
-            finalType = declaredType;
-            if (declaredType != Type::Error && initType != Type::Error && declaredType != initType) {
+            finalBaseType = declaredType;
+            if (declaredType != Type::Error && initType.base != Type::Error &&
+                declaredType != initType.base) {
                 addError("type mismatch in initialization of '" + std::string(decl.name) +
                              "': expected '" + std::string(typeName(declaredType)) +
-                             "', got '" + std::string(typeName(initType)) + "'",
+                             "', got '" + std::string(typeName(initType.base)) + "'",
                          decl.initializer->offset);
             }
         } else {
-            if (initType == Type::Void) {
+            if (initType.base == Type::Void) {
                 addError("cannot infer type of '" + std::string(decl.name) +
                              "' from 'void' expression",
                          decl.initializer->offset);
             } else {
-                finalType = initType;
+                finalBaseType = initType.base;
             }
         }
 
@@ -275,61 +395,102 @@ private:
             bindKind = BindingKind::Const;
         }
 
-        declareInCurrentScope(decl.name, Symbol{finalType, bindKind}, decl.offset);
+        // `code let` and ordinary `let` inside a Code context produce Code bindings.
+        // Local `var` and `const` retain concrete value semantics.
+        ValueKind bindValueKind = ValueKind::Value;
+        if (decl.isCode || (bindKind == BindingKind::Let && inCodeContext())) {
+            bindValueKind = ValueKind::Code;
+        }
+
+        const auto symId = declareInCurrentScope(
+            decl.name, finalBaseType, bindValueKind, bindKind, decl.offset, constInt, constBool);
+        if (symId.has_value()) {
+            result_.varDeclSymbols[&decl] = *symId;
+        }
     }
 
-    Type analyzeConstInitializer(const Expr& expr) {
+    Type analyzeConstInitializer(const Expr& expr,
+                                 std::optional<std::int32_t>& outInt,
+                                 std::optional<bool>& outBool) {
         if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(&expr)) {
-            return analyzeIntegerLiteral(*intExpr, false);
+            const Type t = analyzeIntegerLiteral(*intExpr, false, &outInt);
+            recordExpr(expr, ExprType{t, ValueKind::Value});
+            return t;
         }
         if (const auto* boolExpr = dynamic_cast<const BoolExpr*>(&expr)) {
-            (void)boolExpr;
+            outBool = boolExpr->value;
+            recordExpr(expr, ExprType{Type::Bool, ValueKind::Value});
             return Type::Bool;
         }
         if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
             if (unary->op == UnaryOp::Minus) {
                 if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(unary->operand.get())) {
-                    return analyzeIntegerLiteral(*intExpr, true);
+                    const Type t = analyzeIntegerLiteral(*intExpr, true, &outInt);
+                    recordExpr(*intExpr, ExprType{t, ValueKind::Value});
+                    recordExpr(expr, ExprType{t, ValueKind::Value});
+                    return t;
                 }
             }
             addError("compile-time constant expression evaluation is not supported yet", expr.offset);
+            recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
             return Type::Error;
         }
         if (const auto* nameExpr = dynamic_cast<const NameExpr*>(&expr)) {
-            const Symbol* sym = lookupSymbol(nameExpr->name);
-            if (!sym) {
+            const auto symId = lookupSymbolId(nameExpr->name);
+            if (!symId.has_value()) {
                 addError("use of undeclared identifier '" + std::string(nameExpr->name) + "'",
                          nameExpr->offset);
+                recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
                 return Type::Error;
             }
-            if (sym->kind != BindingKind::Const) {
+            result_.nameBindings[nameExpr] = *symId;
+            const SymbolInfo& sym = result_.symbols[*symId];
+            if (sym.bindingKind != BindingKind::Const) {
                 addError("const initializer cannot reference non-const binding '" +
                              std::string(nameExpr->name) + "'",
                          nameExpr->offset);
+                recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
                 return Type::Error;
             }
-            return sym->type;
+            outInt = sym.constIntValue;
+            outBool = sym.constBoolValue;
+            recordExpr(expr, ExprType{sym.baseType, ValueKind::Value});
+            return sym.baseType;
         }
         if (dynamic_cast<const BinaryExpr*>(&expr) != nullptr) {
             addError("compile-time constant expression evaluation is not supported yet", expr.offset);
+            recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
             return Type::Error;
         }
         addError("const initializer must be a compile-time constant", expr.offset);
+        recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
         return Type::Error;
     }
 
     void analyzeAssign(const AssignStmt& stmt) {
-        const Symbol* sym = lookupSymbol(stmt.target);
-        const Type rhsType = analyzeExpr(*stmt.value);
+        const auto symId = lookupSymbolId(stmt.target);
+        const ExprType rhsType = analyzeExpr(*stmt.value);
+        markMaterializedIfCode(*stmt.value, rhsType);
 
-        if (!sym) {
+        if (!symId.has_value()) {
             addError("assignment to undeclared identifier '" + std::string(stmt.target) + "'",
                      stmt.offset);
             return;
         }
 
-        if (sym->kind != BindingKind::Var) {
-            switch (sym->kind) {
+        result_.assignTargets[&stmt] = *symId;
+        const SymbolInfo& sym = result_.symbols[*symId];
+
+        if (inCodeContext() && !codeBaseScopeDepths_.empty() &&
+            sym.scopeDepth < codeBaseScopeDepths_.back()) {
+            addError("modifying outer variable '" + std::string(stmt.target) +
+                         "' inside a 'code' context is not supported",
+                     stmt.offset);
+            return;
+        }
+
+        if (sym.bindingKind != BindingKind::Var) {
+            switch (sym.bindingKind) {
                 case BindingKind::Let:
                     addError("cannot assign to immutable 'let' binding '" +
                                  std::string(stmt.target) + "'",
@@ -354,49 +515,91 @@ private:
             return;
         }
 
-        if (sym->type == Type::Error || rhsType == Type::Error) {
+        if (sym.baseType == Type::Error || rhsType.base == Type::Error) {
             return;
         }
 
         if (stmt.op == AssignOp::Assign) {
-            if (sym->type != rhsType) {
+            if (sym.baseType != rhsType.base) {
                 addError("type mismatch in assignment to '" + std::string(stmt.target) +
-                             "': expected '" + std::string(typeName(sym->type)) +
-                             "', got '" + std::string(typeName(rhsType)) + "'",
+                             "': expected '" + std::string(typeName(sym.baseType)) +
+                             "', got '" + std::string(typeName(rhsType.base)) + "'",
                          stmt.offset);
             }
             return;
         }
 
-        // All compound assignments (+=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=) require i32.
-        if (sym->type != Type::I32 || rhsType != Type::I32) {
+        if (sym.baseType != Type::I32 || rhsType.base != Type::I32) {
             addError("compound assignment requires 'i32' operands", stmt.offset);
         }
     }
 
     void analyzeIncDec(const IncDecStmt& stmt) {
-        const Symbol* sym = lookupSymbol(stmt.target);
-        if (!sym) {
+        const auto symId = lookupSymbolId(stmt.target);
+        if (!symId.has_value()) {
             addError("increment/decrement of undeclared identifier '" +
                          std::string(stmt.target) + "'",
                      stmt.offset);
             return;
         }
-        if (sym->kind != BindingKind::Var) {
+
+        result_.incDecTargets[&stmt] = *symId;
+        const SymbolInfo& sym = result_.symbols[*symId];
+
+        if (inCodeContext() && !codeBaseScopeDepths_.empty() &&
+            sym.scopeDepth < codeBaseScopeDepths_.back()) {
+            addError("modifying outer variable '" + std::string(stmt.target) +
+                         "' inside a 'code' context is not supported",
+                     stmt.offset);
+            return;
+        }
+
+        if (sym.bindingKind != BindingKind::Var) {
             addError("cannot modify immutable binding '" + std::string(stmt.target) +
                          "' with ++/--",
                      stmt.offset);
             return;
         }
-        if (sym->type != Type::Error && sym->type != Type::I32) {
+        if (sym.baseType != Type::Error && sym.baseType != Type::I32) {
             addError("++/-- requires mutable 'i32' variable, got '" +
-                         std::string(typeName(sym->type)) + "'",
+                         std::string(typeName(sym.baseType)) + "'",
                      stmt.offset);
         }
     }
 
     void analyzeReturn(const ReturnStmt& stmt) {
-        if (currentReturnType_ == Type::Void) {
+        ReturnFrame& frame = returnFrames_.back();
+
+        if (frame.isCodeBlock) {
+            if (!stmt.value) {
+                addError("'code' block cannot have empty return; Code<void> is not supported",
+                         stmt.offset);
+                return;
+            }
+            const ExprType valType = analyzeExpr(*stmt.value);
+            if (valType.base == Type::Void) {
+                addError("'code' block cannot return 'void'; Code<void> is not supported",
+                         stmt.value->offset);
+                return;
+            }
+            if (valType.base == Type::Error) {
+                return;
+            }
+            if (!frame.hasInferredType) {
+                frame.expectedReturnType = valType.base;
+                frame.hasInferredType = true;
+            } else if (frame.expectedReturnType != valType.base) {
+                addError("inconsistent return type in 'code' block: expected '" +
+                             std::string(typeName(frame.expectedReturnType)) +
+                             "', got '" + std::string(typeName(valType.base)) + "'",
+                         stmt.value->offset);
+            }
+            return;
+        }
+
+        // Function return boundary.
+        const Type expected = frame.expectedReturnType;
+        if (expected == Type::Void) {
             if (stmt.value) {
                 (void)analyzeExpr(*stmt.value);
                 addError("void function cannot return a value", stmt.value->offset);
@@ -405,29 +608,30 @@ private:
         }
 
         if (!stmt.value) {
-            if (currentReturnType_ != Type::Error) {
+            if (expected != Type::Error) {
                 addError("non-void function must return a value of type '" +
-                             std::string(typeName(currentReturnType_)) + "'",
+                             std::string(typeName(expected)) + "'",
                          stmt.offset);
             }
             return;
         }
 
-        const Type valType = analyzeExpr(*stmt.value);
-        if (currentReturnType_ != Type::Error && valType != Type::Error &&
-            valType != currentReturnType_) {
-            addError("return type mismatch: expected '" +
-                         std::string(typeName(currentReturnType_)) +
-                         "', got '" + std::string(typeName(valType)) + "'",
+        const ExprType valType = analyzeExpr(*stmt.value);
+        markMaterializedIfCode(*stmt.value, valType);
+
+        if (expected != Type::Error && valType.base != Type::Error && valType.base != expected) {
+            addError("return type mismatch: expected '" + std::string(typeName(expected)) +
+                         "', got '" + std::string(typeName(valType.base)) + "'",
                      stmt.value->offset);
         }
     }
 
     void analyzeIf(const IfStmt& stmt) {
-        const Type condType = analyzeExpr(*stmt.condition);
-        if (condType != Type::Error && condType != Type::Bool) {
+        const ExprType condType = analyzeExpr(*stmt.condition);
+        markMaterializedIfCode(*stmt.condition, condType);
+        if (condType.base != Type::Error && condType.base != Type::Bool) {
             addError("if condition must have type 'bool', got '" +
-                         std::string(typeName(condType)) + "'",
+                         std::string(typeName(condType.base)) + "'",
                      stmt.condition->offset);
         }
 
@@ -439,28 +643,30 @@ private:
     }
 
     void analyzeForCond(const ForCondStmt& stmt) {
-        const Type condType = analyzeExpr(*stmt.condition);
-        if (condType != Type::Error && condType != Type::Bool) {
+        const ExprType condType = analyzeExpr(*stmt.condition);
+        markMaterializedIfCode(*stmt.condition, condType);
+        if (condType.base != Type::Error && condType.base != Type::Bool) {
             addError("for condition must have type 'bool', got '" +
-                         std::string(typeName(condType)) + "'",
+                         std::string(typeName(condType.base)) + "'",
                      stmt.condition->offset);
         }
         analyzeBlockInNewScope(*stmt.body);
     }
 
     void analyzeForIn(const ForInStmt& stmt) {
-        // Evaluate iterable in the enclosing scope before introducing the loop variable.
         if (const auto* range = dynamic_cast<const RangeExpr*>(stmt.iterable.get())) {
-            const Type startType = analyzeExpr(*range->start);
-            const Type endType = analyzeExpr(*range->end);
-            if (startType != Type::Error && startType != Type::I32) {
+            const ExprType startType = analyzeExpr(*range->start);
+            const ExprType endType = analyzeExpr(*range->end);
+            markMaterializedIfCode(*range->start, startType);
+            markMaterializedIfCode(*range->end, endType);
+            if (startType.base != Type::Error && startType.base != Type::I32) {
                 addError("range start must have type 'i32', got '" +
-                             std::string(typeName(startType)) + "'",
+                             std::string(typeName(startType.base)) + "'",
                          range->start->offset);
             }
-            if (endType != Type::Error && endType != Type::I32) {
+            if (endType.base != Type::Error && endType.base != Type::I32) {
                 addError("range end must have type 'i32', got '" +
-                             std::string(typeName(endType)) + "'",
+                             std::string(typeName(endType.base)) + "'",
                          range->end->offset);
             }
         } else {
@@ -469,38 +675,43 @@ private:
         }
 
         pushScope();
-        declareInCurrentScope(stmt.varName, Symbol{Type::I32, BindingKind::LoopVar}, stmt.varOffset);
+        const auto loopSym = declareInCurrentScope(
+            stmt.varName, Type::I32, ValueKind::Value, BindingKind::LoopVar, stmt.varOffset);
+        if (loopSym.has_value()) {
+            result_.loopVarSymbols[&stmt] = *loopSym;
+        }
         for (const auto& bodyStmt : stmt.body->statements) {
             analyzeStmt(*bodyStmt);
         }
         popScope();
     }
 
-    Type analyzeIntegerLiteral(const IntegerExpr& expr, bool isNegated) {
+    Type analyzeIntegerLiteral(const IntegerExpr& expr,
+                               bool isNegated,
+                               std::optional<std::int32_t>* outValue = nullptr) {
         std::uint64_t magnitude = 0;
         const std::uint64_t limit = isNegated ? kMinI32Magnitude : kMaxI32Magnitude;
         if (!parseDecimalMagnitude(expr.rawText, limit, magnitude)) {
             addError("integer literal out of i32 range", expr.offset);
             return Type::Error;
         }
+        if (outValue) {
+            *outValue = magnitudeToI32(magnitude, isNegated);
+        }
         return Type::I32;
     }
 
-    Type analyzeExpr(const Expr& expr) {
+    ExprType analyzeExpr(const Expr& expr) {
         if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(&expr)) {
-            return analyzeIntegerLiteral(*intExpr, false);
+            const Type t = analyzeIntegerLiteral(*intExpr, false);
+            return recordExpr(expr, ExprType{t, inCodeContext() ? ValueKind::Code : ValueKind::Value});
         }
         if (dynamic_cast<const BoolExpr*>(&expr) != nullptr) {
-            return Type::Bool;
+            return recordExpr(
+                expr, ExprType{Type::Bool, inCodeContext() ? ValueKind::Code : ValueKind::Value});
         }
         if (const auto* nameExpr = dynamic_cast<const NameExpr*>(&expr)) {
-            const Symbol* sym = lookupSymbol(nameExpr->name);
-            if (!sym) {
-                addError("use of undeclared identifier '" + std::string(nameExpr->name) + "'",
-                         nameExpr->offset);
-                return Type::Error;
-            }
-            return sym->type;
+            return analyzeNameExpr(*nameExpr);
         }
         if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
             return analyzeUnaryExpr(*unary);
@@ -511,51 +722,130 @@ private:
         if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
             return analyzeCallExpr(*call);
         }
+        if (const auto* codeBlock = dynamic_cast<const CodeBlockExpr*>(&expr)) {
+            return analyzeCodeBlockExpr(*codeBlock);
+        }
         addError("unsupported expression", expr.offset);
-        return Type::Error;
+        return recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
     }
 
-    Type analyzeUnaryExpr(const UnaryExpr& expr) {
-        if (expr.op == UnaryOp::Minus) {
-            if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(expr.operand.get())) {
-                return analyzeIntegerLiteral(*intExpr, true);
+    ExprType analyzeNameExpr(const NameExpr& expr) {
+        const auto symId = lookupSymbolId(expr.name);
+        if (!symId.has_value()) {
+            addError("use of undeclared identifier '" + std::string(expr.name) + "'", expr.offset);
+            return recordExpr(expr, ExprType{Type::Error, ValueKind::Value});
+        }
+
+        result_.nameBindings[&expr] = *symId;
+        const SymbolInfo& sym = result_.symbols[*symId];
+
+        // Temporary prototype capture boundary: forbid capturing outer mutable `var` in Code.
+        if (inCodeContext() && !codeBaseScopeDepths_.empty() &&
+            sym.scopeDepth < codeBaseScopeDepths_.back()) {
+            if (sym.bindingKind == BindingKind::Var) {
+                addError("capturing outer mutable variable '" + std::string(expr.name) +
+                             "' in a 'code' context is not supported yet",
+                         expr.offset);
+                return recordExpr(expr, ExprType{Type::Error, ValueKind::Code});
             }
         }
 
-        const Type operandType = analyzeExpr(*expr.operand);
-        if (operandType == Type::Error) {
-            return Type::Error;
+        const ValueKind resultKind =
+            inCodeContext() ? ValueKind::Code : sym.valueKind;
+        return recordExpr(expr, ExprType{sym.baseType, resultKind});
+    }
+
+    ExprType analyzeCodeBlockExpr(const CodeBlockExpr& expr) {
+        const EvalContext outerContext = currentContext();
+
+        contextStack_.push_back(EvalContext::Code);
+        returnFrames_.push_back(ReturnFrame{true, Type::Error, false, expr.offset});
+        pushScope();
+        codeBaseScopeDepths_.push_back(currentScopeDepth());
+
+        for (const auto& stmt : expr.body->statements) {
+            analyzeStmt(*stmt);
+        }
+
+        const ReturnFrame frame = returnFrames_.back();
+        const bool returnsAllPaths = guaranteedReturns(*expr.body);
+
+        codeBaseScopeDepths_.pop_back();
+        popScope();
+        returnFrames_.pop_back();
+        contextStack_.pop_back();
+
+        Type resultBase = Type::Error;
+        if (!returnsAllPaths) {
+            addError("'code' block does not return a value on all control paths", expr.offset);
+        }
+        if (!frame.hasInferredType) {
+            if (returnsAllPaths) {
+                addError("cannot infer result type of 'code' block without a return statement",
+                         expr.offset);
+            }
+        } else {
+            resultBase = frame.expectedReturnType;
+            result_.codeBlockReturnTypes[&expr] = resultBase;
+        }
+
+        // Record the CodeBlockExpr itself in the enclosing context, with ValueKind::Code.
+        result_.exprTypes[&expr] = ExprType{resultBase, ValueKind::Code};
+        result_.exprContexts[&expr] = outerContext;
+        return ExprType{resultBase, ValueKind::Code};
+    }
+
+    ExprType analyzeUnaryExpr(const UnaryExpr& expr) {
+        const ValueKind outKind = inCodeContext() ? ValueKind::Code : ValueKind::Value;
+
+        if (expr.op == UnaryOp::Minus) {
+            if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(expr.operand.get())) {
+                const Type t = analyzeIntegerLiteral(*intExpr, true);
+                recordExpr(*intExpr, ExprType{t, outKind});
+                return recordExpr(expr, ExprType{t, outKind});
+            }
+        }
+
+        const ExprType operandType = analyzeExpr(*expr.operand);
+        markMaterializedIfCode(*expr.operand, operandType);
+        if (operandType.base == Type::Error) {
+            return recordExpr(expr, ExprType{Type::Error, outKind});
         }
 
         switch (expr.op) {
             case UnaryOp::Plus:
             case UnaryOp::Minus:
             case UnaryOp::BitNot:
-                if (operandType != Type::I32) {
+                if (operandType.base != Type::I32) {
                     addError("unary arithmetic/bitwise operator requires 'i32', got '" +
-                                 std::string(typeName(operandType)) + "'",
+                                 std::string(typeName(operandType.base)) + "'",
                              expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::I32;
+                return recordExpr(expr, ExprType{Type::I32, outKind});
 
             case UnaryOp::LogicalNot:
-                if (operandType != Type::Bool) {
+                if (operandType.base != Type::Bool) {
                     addError("logical '!' requires 'bool', got '" +
-                                 std::string(typeName(operandType)) + "'",
+                                 std::string(typeName(operandType.base)) + "'",
                              expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::Bool;
+                return recordExpr(expr, ExprType{Type::Bool, outKind});
         }
-        return Type::Error;
+        return recordExpr(expr, ExprType{Type::Error, outKind});
     }
 
-    Type analyzeBinaryExpr(const BinaryExpr& expr) {
-        const Type lhs = analyzeExpr(*expr.left);
-        const Type rhs = analyzeExpr(*expr.right);
-        if (lhs == Type::Error || rhs == Type::Error) {
-            return Type::Error;
+    ExprType analyzeBinaryExpr(const BinaryExpr& expr) {
+        const ValueKind outKind = inCodeContext() ? ValueKind::Code : ValueKind::Value;
+
+        const ExprType lhs = analyzeExpr(*expr.left);
+        const ExprType rhs = analyzeExpr(*expr.right);
+        markMaterializedIfCode(*expr.left, lhs);
+        markMaterializedIfCode(*expr.right, rhs);
+
+        if (lhs.base == Type::Error || rhs.base == Type::Error) {
+            return recordExpr(expr, ExprType{Type::Error, outKind});
         }
 
         switch (expr.op) {
@@ -569,53 +859,66 @@ private:
             case BinaryOp::BitAnd:
             case BinaryOp::BitXor:
             case BinaryOp::BitOr:
-                if (lhs != Type::I32 || rhs != Type::I32) {
+                if (lhs.base != Type::I32 || rhs.base != Type::I32) {
                     addError("arithmetic/bitwise binary operator requires 'i32' operands", expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::I32;
+                return recordExpr(expr, ExprType{Type::I32, outKind});
 
             case BinaryOp::Lt:
             case BinaryOp::Le:
             case BinaryOp::Gt:
             case BinaryOp::Ge:
-                if (lhs != Type::I32 || rhs != Type::I32) {
+                if (lhs.base != Type::I32 || rhs.base != Type::I32) {
                     addError("relational comparison requires 'i32' operands", expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::Bool;
+                return recordExpr(expr, ExprType{Type::Bool, outKind});
 
             case BinaryOp::Eq:
             case BinaryOp::Ne:
-                if (lhs == Type::Void || rhs == Type::Void || lhs != rhs) {
+                if (lhs.base == Type::Void || rhs.base == Type::Void || lhs.base != rhs.base) {
                     addError("equality comparison requires matching 'i32' or 'bool' operands",
                              expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::Bool;
+                return recordExpr(expr, ExprType{Type::Bool, outKind});
 
             case BinaryOp::LogicalAnd:
             case BinaryOp::LogicalOr:
-                if (lhs != Type::Bool || rhs != Type::Bool) {
+                if (lhs.base != Type::Bool || rhs.base != Type::Bool) {
                     addError("logical operator requires 'bool' operands", expr.offset);
-                    return Type::Error;
+                    return recordExpr(expr, ExprType{Type::Error, outKind});
                 }
-                return Type::Bool;
+                return recordExpr(expr, ExprType{Type::Bool, outKind});
         }
-        return Type::Error;
+        return recordExpr(expr, ExprType{Type::Error, outKind});
     }
 
-    Type analyzeCallExpr(const CallExpr& call) {
-        const auto it = functions_.find(call.callee);
-        if (it == functions_.end()) {
+    ExprType analyzeCallExpr(const CallExpr& call) {
+        const auto it = functionNameToIndex_.find(call.callee);
+        if (it == functionNameToIndex_.end()) {
             addError("call to undeclared function '" + std::string(call.callee) + "'", call.offset);
             for (const auto& arg : call.args) {
                 (void)analyzeExpr(*arg);
             }
-            return Type::Error;
+            return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
         }
 
-        const FunctionSignature& sig = it->second;
+        const std::size_t fnIndex = it->second;
+        result_.callTargets[&call] = fnIndex;
+        const FunctionInfo& sig = result_.functions[fnIndex];
+
+        if (inCodeContext() && !sig.isCode) {
+            addError("cannot call normal function '" + std::string(call.callee) +
+                         "' from a 'code' context",
+                     call.offset);
+        }
+
+        if (currentFunctionIsCode_ && sig.isCode && currentFunctionIndex_.has_value()) {
+            codeCallGraph_[*currentFunctionIndex_].push_back({fnIndex, call.offset});
+        }
+
         if (call.args.size() != sig.paramTypes.size()) {
             addError("function '" + std::string(call.callee) + "' expects " +
                          std::to_string(sig.paramTypes.size()) + " argument(s), got " +
@@ -626,17 +929,48 @@ private:
         const std::size_t count =
             call.args.size() < sig.paramTypes.size() ? call.args.size() : sig.paramTypes.size();
         for (std::size_t i = 0; i < call.args.size(); ++i) {
-            const Type argType = analyzeExpr(*call.args[i]);
-            if (i < count && argType != Type::Error && sig.paramTypes[i] != Type::Error &&
-                argType != sig.paramTypes[i]) {
+            const ExprType argType = analyzeExpr(*call.args[i]);
+            if (!sig.isCode) {
+                markMaterializedIfCode(*call.args[i], argType);
+            }
+            if (i < count && argType.base != Type::Error && sig.paramTypes[i] != Type::Error &&
+                argType.base != sig.paramTypes[i]) {
                 addError("argument " + std::to_string(i + 1) + " of '" + std::string(call.callee) +
                              "' expects '" + std::string(typeName(sig.paramTypes[i])) +
-                             "', got '" + std::string(typeName(argType)) + "'",
+                             "', got '" + std::string(typeName(argType.base)) + "'",
                          call.args[i]->offset);
             }
         }
 
-        return sig.returnType;
+        const ValueKind resultKind = sig.isCode ? ValueKind::Code : ValueKind::Value;
+        return recordExpr(call, ExprType{sig.returnType, resultKind});
+    }
+
+    void checkCodeFunctionRecursion(const Program& program) {
+        (void)program;
+        const std::size_t n = result_.functions.size();
+        std::vector<int> state(n, 0);  // 0 = unvisited, 1 = visiting, 2 = done
+
+        auto dfs = [&](auto& self, std::size_t u) -> void {
+            state[u] = 1;
+            for (const auto& [v, callOffset] : codeCallGraph_[u]) {
+                if (state[v] == 1) {
+                    addError("recursion in 'code' function '" +
+                                 std::string(result_.functions[v].name) +
+                                 "' is not supported yet",
+                             callOffset);
+                } else if (state[v] == 0) {
+                    self(self, v);
+                }
+            }
+            state[u] = 2;
+        };
+
+        for (std::size_t i = 0; i < n; ++i) {
+            if (result_.functions[i].isCode && state[i] == 0) {
+                dfs(dfs, i);
+            }
+        }
     }
 
     bool guaranteedReturns(const Stmt& stmt) const {
@@ -657,15 +991,19 @@ private:
                    guaranteedReturns(*ifStmt->elseBranch);
         }
         if (dynamic_cast<const ForInfiniteStmt*>(&stmt) != nullptr) {
-            // Without break/exit in this phase, an infinite loop never falls through.
             return true;
         }
         return false;
     }
 
-    std::unordered_map<std::string_view, FunctionSignature> functions_;
-    std::vector<std::unordered_map<std::string_view, Symbol>> scopes_;
-    Type currentReturnType_ = Type::Error;
+    std::unordered_map<std::string_view, std::size_t> functionNameToIndex_;
+    std::vector<std::unordered_map<std::string_view, SymbolId>> scopes_;
+    std::vector<EvalContext> contextStack_;
+    std::vector<ReturnFrame> returnFrames_;
+    std::vector<std::size_t> codeBaseScopeDepths_;
+    std::optional<std::size_t> currentFunctionIndex_;
+    bool currentFunctionIsCode_ = false;
+    std::vector<std::vector<std::pair<std::size_t, std::size_t>>> codeCallGraph_;
     SemaResult result_;
 };
 
