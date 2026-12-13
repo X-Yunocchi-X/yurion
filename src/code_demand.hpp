@@ -56,7 +56,7 @@ struct ReturnPath {
     const ReturnStmt* statement;
 };
 
-// Inclusive tests equality with the terminal value before stepping. Never form end + 1.
+// Never form end + 1 in the source integer type.
 enum class LoopKind { Condition, HalfOpen, Inclusive, Infinite };
 
 struct LoopCarriedValue {
@@ -65,6 +65,19 @@ struct LoopCarriedValue {
     ComputationId header;
     std::optional<ComputationId> backedge;
     ComputationId output;
+};
+
+enum class LoopSchedule { Skip, Control, Fold, Select };
+
+struct LoopPlan {
+    LoopSchedule schedule = LoopSchedule::Skip;
+    // Indices into carried, starting at the demanded output. Each link
+    // crosses exactly one PreviousIteration edge.
+    std::vector<std::size_t> history;
+    std::optional<ComputationId> testHeader;
+    std::optional<ComputationId> update;
+    std::optional<ComputationId> resetIndex;
+    std::optional<ComputationId> resetValue;
 };
 
 struct LoopRecord {
@@ -81,6 +94,7 @@ struct LoopRecord {
     std::optional<ComputationId> end;
     std::optional<ComputationId> index;
     std::vector<LoopCarriedValue> carried;
+    LoopPlan plan;
 };
 
 enum class ComputationKind {

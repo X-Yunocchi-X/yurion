@@ -165,12 +165,47 @@ void testDiagnostics() {
     reject("func invalid() void { prove false; }");
     reject("func invalid(x: i32) void { assert x / 2 == 1; }");
     reject("func invalid(x: i32) void { assert x % 2 == 1; }");
-    reject("func f() i32 { return code { var x = 0; for { x++; } return x; }; }", "Code loop");
-    reject("func f() i32 { return code { for { assert true; } return 1; }; }", "Code loop");
+    reject("func f() i32 { return code { var x = 0; for i in 0..4 { "
+           "if x > i { x = i; } else { x++; } } return x; }; }", "Code loop");
+    reject("code func f(flag: bool) i32 { var x = 0; for { x++; } "
+           "if flag { return x; } return 3; } func host() i32 { return f(true); }", "Code loop");
+    reject("func f() i32 { return code { var i = 0; var x = 0; "
+           "for i < 4 { i++; x = i; } return x; }; }", "Code loop");
+    reject("code func f(flag: bool) i32 { var x = 0; for i in 0..4 { "
+           "if flag { x++; } } return x; } func host() i32 { return f(true); }", "Code loop");
     reject("code func f() i32 { prove false; return 0; }");
     std::string product = "x";
     for (int i = 1; i < 17; ++i) product += " * x";
     reject("func f(x: i32) void { trustme " + product + " > 0; }", "512-bit");
+}
+
+void testLoops(bool dump) {
+    ProgramIR p(R"(
+        code func sum(x: i32) i32 {
+            var a = 0;
+            var product = 1;
+            for i in 0..100 { a += x; product *= x; }
+            return a;
+        }
+        export func accumulate(x: i32) i32 { return sum(x); }
+        export func previous(n: i32) i32 {
+            return code { var x = 1; var result = 0;
+                for i in 0..n { result = x; x = 100 / (n - i - 1); }
+                return result; };
+        }
+    )");
+    auto m = p.generate();
+    if (dump) m->print(llvm::outs(), nullptr);
+    auto& fn = *m->getFunction("accumulate");
+    CHECK(calls(fn, "llvm.sadd.with.overflow.i32") == 1);
+    CHECK(calls(fn, "llvm.smul.with.overflow.i32") == 0);
+    int phis = 0;
+    for (auto& i : llvm::instructions(fn)) {
+        CHECK(!i.mayReadOrWriteMemory() || llvm::isa<llvm::CallInst>(i));
+        CHECK(!llvm::isa<llvm::AllocaInst>(i));
+        if (llvm::isa<llvm::PHINode>(i)) ++phis;
+    }
+    CHECK(phis == 2);
 }
 
 void testCode() {
@@ -377,6 +412,56 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
 
     const std::string first = "code func first(a: i32, b: i32) i32 { return a; } ";
     const std::string main = "export func main() i32 { ";
+    auto loop = [&](std::string body, int expected, bool trust = false) {
+        run(main + "return code { " + body + " }; }", expected, trust);
+    };
+    loop("var sum = 0; var product = 1; for i in 0..100 { sum += 2; product *= 2; } return sum;", 200);
+    loop("var x = 2147483647; for i in 0..1 { x++; } return x;", trap);
+    const std::string overwrite = "code func f(n: i32) i32 { var x = 2147483647 + 1; "
+                                  "for i in 0..n { x = 10; } return x; } ";
+    run(overwrite + main + "return f(0); }", trap);
+    run(overwrite + main + "return f(-1); }", trap);
+    run(overwrite + main + "return f(1) + f(5); }", 20);
+    const std::string previous = "code func f(n: i32) i32 { var x = 1; var result = 0; "
+                                 "for i in 0..n { result = x; x = 100 / (n - i - 1); } return result; } ";
+    run(previous + main + "return f(0) + f(1) + f(3); }", 101);
+    loop("var x = 1; var y = 0; for i in 0..4 { y = x; x = 24 / i; } return y;", 12);
+    loop("var x = 0; var y = 1; var z = 2; for i in 0..5 { x = y; y = z; z++; } return x;", 5);
+    loop("var x = 1 / 0; for i in 0..6 { if i == 2 { x = 10; } else { x++; } } return x;", 13);
+    loop("var x = 2147483647; for i in 0..4 { if i == 1 { x = 10; } else { x++; } } return x;", 12);
+    loop("var x = 1 / 0; for i in 0..2 { if i == 2 { x = 10; } } return x;", trap);
+    loop("var x = 0; for i in 0..6 { if i < 3 { x += i; } } return x;", 3);
+    loop("var x = 1; for i in 0..3 { for j in 0..2 { x += i + j; } } return x;", 10);
+    run("code func twice(x: i32) i32 { return x + x; } " + main +
+        "return code { var x = 0; for i in 0..4 { x += twice(i) + twice(i + 1); } return x; }; }", 32);
+    loop("for 1 / 0 > 1 {} for i in 1 / 0..2 {} for {} return 10;", 10);
+    loop("var x = 0; for i in 2147483646..=2147483647 { x++; } return x;", 2);
+    loop("var x = 0; for x < 5 { x++; } return x;", 5);
+    loop("var x = 0; for x < 8 { x++; if x == 4 { return x; } assert x < 4; } return x;", 4);
+    loop("var x = 3; for false { x = 1 / 0; } return x;", 3);
+    loop("for i in 0..4 { let t = code { assert i < 3; return i; }; assert t == i; } return 9;", trap);
+    loop("var x = 0; for i in 0..4 { let t = code { assert i < 4; return i; }; x += t + t; } return x;", 12);
+    run("code func add(n: i32, y: i32) i32 { var s = 0; for i in 0..n { s += y; } return s; } " +
+        main + "return code { return add(0, 1 / 0) + add(3, 2 + 3); }; }", 15);
+    loop("for i in 0..0 { assert false; } return 9;", 9);
+    const std::string check = "code func f(x: i32) i32 { for i in 0..100 { assert x > i; } return 10; } ";
+    run(check + main + "return f(100); }", 10);
+    run(check + main + "return f(99); }", trap);
+    run(main + "var sum = 0; for n in 0..4 { code let t = { var x = 0; "
+        "for i in 0..n { x += n; } return x; }; sum += t + t; } return sum; }", 28);
+    loop("for i in 0..5 { if i == 3 { return i; } assert i < 3; } return 9;", 3);
+    loop("for i in 0..5 { if i > 2 { assert i < 4; } } return 1;", trap);
+    loop("for i in 0..3 { trustme i < 2; } return 8;", 8);
+    loop("for i in 0..3 { trustme i < 2; } return 8;", trap, true);
+    loop("for i in 0..3 { for j in 0..2 { assert i + j < 4; } } return 4;", 4);
+    loop("for { return 7; }", 7);
+    loop("var x = 0; for { x = 1; } return 1 / 0 + x;", timeout);
+    loop("var x = 0; for true { x++; } assert false; return x;", timeout);
+    loop("for { assert false; } return 1;", trap);
+    const std::string stop = "code func stop() i32 { var x = 0; for { x = 1; } return x; } ";
+    run(stop + main + "return code { for i in stop()..(1 / 0) { assert false; } return 2; }; }", timeout);
+    run(stop + main + "return code { for i in (1 / 0)..stop() { assert false; } return 2; }; }", trap);
+    run(stop + main + "return code { if false && stop() > 0 { return 1; } return 5; }; }", 5);
     run(first + main + "code let t = first(10, 2147483647 + 1); return t; }", 10);
     run(first + main + "return first(10, 2147483647 + 1); }", trap);
     run(first + main + "return first(10, first(1, 1 / 0)); }", trap);
@@ -477,6 +562,7 @@ int main(int argc, char** argv) {
             testSafety();
             testDiagnostics();
             testCode();
+            testLoops(argc == 2 && llvm::StringRef(argv[1]) == "--dump-loops");
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

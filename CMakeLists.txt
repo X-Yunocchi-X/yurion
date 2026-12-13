@@ -125,7 +125,7 @@ set_target_properties(abstract_value_tests PROPERTIES
 
 target_link_libraries(abstract_value_tests PRIVATE yurion_abstract_value)
 
-add_library(yurion_fact_analysis STATIC src/fact_analysis.cpp src/code_demand.cpp)
+add_library(yurion_fact_analysis STATIC src/fact_analysis.cpp src/code_demand.cpp src/code_loop.cpp)
 
 set_target_properties(yurion_fact_analysis PROPERTIES
     CXX_STANDARD 20

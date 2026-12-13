@@ -57,6 +57,7 @@ class Generator {
         std::unordered_map<ComputationId, Value*> eager;
         BasicBlock* exit = nullptr;
         std::vector<std::pair<BasicBlock*, Value*>> returns;
+        std::optional<LoopId> iteration;
     };
     struct Header {
         BasicBlock* entry;
@@ -168,6 +169,7 @@ private:
     }
 
     void guard(Value* valid) {
+        if (!live()) return;
         auto* next = block("checked");
         ir.CreateCondBr(valid, next, panic());
         ir.SetInsertPoint(next);
@@ -339,7 +341,10 @@ private:
             jump(head);
             ir.SetInsertPoint(head);
             auto* test = expression(*loop->condition);
-            if (!live()) return;
+            if (!live()) {
+                seal(head);
+                return;
+            }
             auto* body = block("body");
             auto* exit = block("exit");
             ir.CreateCondBr(test, body, exit);
@@ -447,6 +452,7 @@ private:
 
     template <typename EmitRight>
     Value* shortCircuit(Value* left, bool isOr, EmitRight emitRight) {
+        if (!live()) return nullptr;
         auto* from = ir.GetInsertBlock();
         auto* rhs = block("rhs");
         auto* merge = block("logical");
@@ -525,7 +531,7 @@ private:
     }
 
     Available lookup(Memo& memo, BasicBlock* at) {
-        // Predecessors are final except for ordinary loop headers. Walk the
+        // Predecessors are final except for open loop headers. Walk the
         // acyclic part iteratively, stopping at the dynamic creation boundary.
         std::vector<BasicBlock*> work{at};
         auto& known = memo.values;
@@ -549,8 +555,8 @@ private:
                 if (!header.open || (initial.value && !initial.ready)) {
                     known[bb] = initial;
                 } else {
-                    // Only a code let created outside this ordinary loop can
-                    // reach its open header. Complete the backedge at seal().
+                    // A value created outside the loop may first be
+                    // demanded inside it. Complete its backedge at seal().
                     auto pair = phis(memo, bb, true);
                     incoming(pair, header.entry, initial);
                     known[bb] = pair;
@@ -609,14 +615,17 @@ private:
             ir.SetInsertPoint(fresh);
         }
         auto* value = emit();
+        if (!live() && !join) return nullptr;
         if (join) {
             auto* tail = ir.GetInsertBlock();
             jump(join);
             ir.SetInsertPoint(join);
-            auto* phi = ir.CreatePHI(memo.type, 2);
-            phi->addIncoming(prior.value, from);
-            phi->addIncoming(value, tail);
-            value = phi;
+            if (tail) {
+                auto* phi = ir.CreatePHI(memo.type, 2);
+                phi->addIncoming(prior.value, from);
+                phi->addIncoming(value, tail);
+                value = phi;
+            } else value = prior.value;
         }
         memo.values[ir.GetInsertBlock()] = {value};
         return value;
@@ -627,14 +636,21 @@ private:
             throw CodegenDiagnostic{"Code expansion exceeds 100000 nodes", offset};
     }
 
-    Value* request(Instance& frame, ComputationId id) {
+    Value* request(Instance& frame, ComputationId id, bool persistent = false) {
+        if (!live()) return nullptr;
         const auto& n = graph.nodes.at(id);
+        if (auto it = frame.eager.find(id); it != frame.eager.end()) return it->second;
+        if (frame.iteration && frame.region == n.region) {
+            auto c = std::optional<ControlId>{n.control};
+            while (c && !graph.controls[*c].loop) c = graph.controls[*c].parent;
+            if (!c || graph.controls[*c].loop != frame.iteration)
+                return request(*frame.caller, id, true);
+        }
         if (frame.region != n.region) {
             if (!frame.caller) throw CodegenDiagnostic{"missing Code capture"};
-            return request(*frame.caller, id);
+            return request(*frame.caller, id, persistent || frame.iteration.has_value());
         }
         if (frame.region == ordinary) {
-            if (auto it = frame.eager.find(id); it != frame.eager.end()) return it->second;
             if (n.symbol) {
                 auto it = deferred.find(*n.symbol);
                 if (it == deferred.end()) return read(*n.symbol);
@@ -645,13 +661,26 @@ private:
             }
         }
         if (n.kind == ComputationKind::Parameter)
-            return request(*frame.caller, frame.call->actualForParameter.at(id));
-        if (n.kind == ComputationKind::Binding) return request(frame, n.inputs.front());
+            return request(*frame.caller, frame.call->actualForParameter.at(id), persistent);
+        if (n.kind == ComputationKind::Binding) return request(frame, n.inputs.front(), persistent);
+        if (n.kind == ComputationKind::Constant) {
+            account(n.expr ? n.expr->offset : 0);
+            return compute(frame, id);
+        }
+        if (n.kind == ComputationKind::LoopExit) {
+            const auto& l = graph.loops[*n.loop];
+            // An invariant condition can only exit before the first update.
+            if (l.condition && l.plan.schedule == LoopSchedule::Control && !l.plan.testHeader)
+                return request(frame, n.alternatives.front().value, persistent);
+            throw CodegenDiagnostic{"unavailable Code loop output", l.statement->offset};
+        }
+        if (n.kind == ComputationKind::LoopHeader && n.alternatives.size() == 1)
+            return request(frame, n.alternatives.front().value);
         auto& memo = frame.cache.try_emplace(id, Memo{frame.start, type(n.type)}).first->second;
         return reuse(memo, [&] {
             account(n.expr ? n.expr->offset : n.stmt ? n.stmt->offset : 0);
             return compute(frame, id);
-        });
+        }, persistent);
     }
 
     Value* compute(Instance& frame, ComputationId id) {
@@ -669,14 +698,18 @@ private:
                 if (auto* num = dynamic_cast<const IntegerExpr*>(n.expr)) return literal(*num, false);
                 return ir.getInt1(static_cast<const BoolExpr*>(n.expr)->value);
             case K::Unary: {
-                if (auto* step = dynamic_cast<const IncDecStmt*>(n.stmt))
+                if (auto* step = dynamic_cast<const IncDecStmt*>(n.stmt)) {
+                    auto* old = input(0);
+                    if (!live()) return nullptr;
                     return checked(step->op == IncDecOp::PostInc ? BinaryOp::Add : BinaryOp::Sub,
-                                   input(0), ir.getInt32(1), dynamic);
+                                   old, ir.getInt32(1), dynamic);
+                }
                 const auto& u = static_cast<const UnaryExpr&>(*n.expr);
                 if (u.op == UnaryOp::Minus)
                     if (auto* num = dynamic_cast<const IntegerExpr*>(u.operand.get()))
                         return literal(*num, false, true);
                 auto* x = input(0);
+                if (!live()) return nullptr;
                 if (u.op == UnaryOp::Plus) return x;
                 if (u.op == UnaryOp::Minus) return checked(BinaryOp::Sub, ir.getInt32(0), x, dynamic);
                 return ir.CreateNot(x);
@@ -688,6 +721,7 @@ private:
                            : static_cast<const BinaryExpr*>(n.expr)->op;
                 auto* left = input(0);
                 auto* right = input(1);
+                if (!live()) return nullptr;
                 return binary(op, left, right, dynamic);
             }
             case K::LogicalAnd:
@@ -702,25 +736,15 @@ private:
                 auto* value = input(0);
                 auto* lo = input(1);
                 auto* hi = input(2);
+                if (!live()) return nullptr;
                 return intervalValues(static_cast<const RangeExpr&>(*range), value, lo, hi, false, clamp);
             }
             case K::Merge: {
                 auto* test = request(frame, *n.selector);
-                auto* yes = block("code.true");
-                auto* no = block("code.false");
-                auto* join = block("code.merge");
-                ir.CreateCondBr(test, yes, no);
-                auto* result = llvm::PHINode::Create(type(n.type), 2, "version", join);
-                auto arm = [&](BasicBlock* start, const ConditionalInput& edge) {
-                    ir.SetInsertPoint(start);
-                    auto* value = request(frame, edge.value);
-                    result->addIncoming(value, ir.GetInsertBlock());
-                    jump(join);
-                };
-                arm(yes, n.alternatives.at(0));
-                arm(no, n.alternatives.at(1));
-                ir.SetInsertPoint(join);
-                return result;
+                if (!live()) return nullptr;
+                return selectVersion(test,
+                    [&] { return request(frame, n.alternatives.at(0).value); },
+                    [&] { return request(frame, n.alternatives.at(1).value); });
             }
             case K::CodeBlock:
             case K::Call: return expand(frame, id);
@@ -729,10 +753,153 @@ private:
         }
     }
 
+    // The iteration frame owns only values created in this dynamic iteration.
+    // Captures live in the enclosing frame, including across open backedges.
+    Value* iterate(Instance& parent, LoopId id, Value* begin, Value* limit,
+                   const LoopCarriedValue* carried, Value* seed) {
+        const auto& l = graph.loops[id];
+        auto* entry = ir.GetInsertBlock();
+        auto* head = block("code.head");
+        headers.emplace(head, Header{entry});
+        jump(head);
+        ir.SetInsertPoint(head);
+        Instance iter{parent.region, head, &parent};
+        iter.iteration = id;
+        llvm::PHINode* index = nullptr;
+        llvm::PHINode* state = nullptr;
+        if (begin) {
+            index = ir.CreatePHI(ir.getInt64Ty(), 2, "index");
+            index->addIncoming(begin, entry);
+        }
+        if (carried) {
+            state = ir.CreatePHI(seed->getType(), 2, "carried");
+            state->addIncoming(seed, entry);
+            iter.eager[carried->header] = state;
+        }
+        BasicBlock* exit = nullptr;
+        if (l.kind != LoopKind::Infinite) {
+            auto* test = index ? ir.CreateICmpSLT(index, limit) : request(iter, *l.condition);
+            if (!live()) {
+                seal(head);
+                return nullptr;
+            }
+            auto* body = block("code.body");
+            exit = block("code.exit");
+            ir.CreateCondBr(test, body, exit);
+            ir.SetInsertPoint(body);
+        }
+        if (index && graph.demanded.nodes[*l.index])
+            iter.eager[*l.index] = ir.CreateTrunc(index, ir.getInt32Ty());
+        flow(iter, l.body);
+        if (live() && carried) {
+            auto update = l.plan.schedule == LoopSchedule::Fold ? *l.plan.update : *carried->backedge;
+            auto* next = request(iter, update);
+            if (live()) state->addIncoming(next, ir.GetInsertBlock());
+        }
+        if (live() && index)
+            index->addIncoming(ir.CreateAdd(index, ir.getInt64(1)), ir.GetInsertBlock());
+        jump(head);
+        seal(head);
+        if (exit) ir.SetInsertPoint(exit);
+        return state;
+    }
+
+    // Split only where the selected version changes. Terminating arms
+    // contribute no incoming edge to the result.
+    template<class Yes, class No>
+    Value* selectVersion(Value* test, Yes yes, No no) {
+        auto* take = block("version.take");
+        auto* skip = block("version.skip");
+        auto* done = block("version.done");
+        ir.CreateCondBr(test, take, skip);
+        ir.SetInsertPoint(take);
+        auto* a = yes();
+        auto* left = ir.GetInsertBlock();
+        jump(done);
+        ir.SetInsertPoint(skip);
+        auto* b = no();
+        auto* right = ir.GetInsertBlock();
+        jump(done);
+        if (!left && !right) {
+            done->eraseFromParent();
+            return nullptr;
+        }
+        ir.SetInsertPoint(done);
+        if (!left) return b;
+        if (!right) return a;
+        auto* result = ir.CreatePHI(a->getType(), 2, "selected");
+        result->addIncoming(a, left);
+        result->addIncoming(b, right);
+        return result;
+    }
+
+    Value* history(Instance& frame, LoopId id, Value* begin, Value* limit, std::size_t distance) {
+        const auto& l = graph.loops[id];
+        const auto& p = l.plan;
+        const auto& c = l.carried[p.history[distance]];
+        account(l.statement->offset);
+        if (distance + 1 < p.history.size() || p.schedule == LoopSchedule::Select) {
+            return selectVersion(ir.CreateICmpSLT(begin, limit), [&]() -> Value* {
+                auto* last = ir.CreateSub(limit, ir.getInt64(1));
+                if (distance + 1 < p.history.size())
+                    return history(frame, id, begin, last, distance + 1);
+                Instance iter{frame.region, ir.GetInsertBlock(), &frame};
+                iter.iteration = id;
+                if (graph.demanded.nodes[*l.index])
+                    iter.eager[*l.index] = ir.CreateTrunc(last, ir.getInt32Ty());
+                return request(iter, *p.update);
+            }, [&] { return request(frame, c.entry); });
+        }
+        Value* seed = nullptr;
+        if (p.resetIndex) {
+            Instance reset{frame.region, ir.GetInsertBlock(), &frame};
+            reset.iteration = id;
+            auto* k = request(reset, *p.resetIndex);
+            reset.eager[*l.index] = k;
+            auto* wide = ir.CreateSExt(k, ir.getInt64Ty());
+            auto* hit = ir.CreateAnd(ir.CreateICmpSLE(begin, wide), ir.CreateICmpSLT(wide, limit));
+            begin = ir.CreateSelect(hit, ir.CreateAdd(wide, ir.getInt64(1)), begin);
+            seed = selectVersion(hit, [&] { return request(reset, *p.resetValue); },
+                                      [&] { return request(frame, c.entry); });
+        } else seed = request(frame, c.entry);
+        return live() ? iterate(frame, id, begin, limit, &c, seed) : nullptr;
+    }
+
+    void codeLoop(Instance& frame, LoopId id) {
+        const auto& l = graph.loops[id];
+        const auto& p = l.plan;
+        account(l.statement->offset);
+        if (p.schedule == LoopSchedule::Skip)
+            throw CodegenDiagnostic{"missing Code loop plan", l.statement->offset};
+        Value* begin = nullptr;
+        Value* limit = nullptr;
+        if (l.index) {
+            auto* lo = request(frame, *l.start);
+            auto* hi = request(frame, *l.end);
+            if (!live()) return;
+            begin = ir.CreateSExt(lo, ir.getInt64Ty());
+            limit = ir.CreateSExt(hi, ir.getInt64Ty());
+            if (l.kind == LoopKind::Inclusive) limit = ir.CreateAdd(limit, ir.getInt64(1));
+        }
+        if (p.schedule != LoopSchedule::Control) {
+            auto* value = history(frame, id, begin, limit, 0);
+            if (live()) frame.eager[l.carried[p.history.front()].output] = value;
+            return;
+        }
+        const LoopCarriedValue* carried = nullptr;
+        for (const auto& c : l.carried)
+            if (c.header == p.testHeader) carried = &c;
+        auto* seed = carried ? request(frame, carried->entry) : nullptr;
+        if (!live()) return;
+        auto* final = iterate(frame, id, begin, limit, carried, seed);
+        if (live() && carried) frame.eager[carried->output] = final;
+    }
+
     void flow(Instance& frame, ControlId id) {
         const auto& control = graph.controls[id];
         for (const auto& step : control.steps) {
-            if (!step.requiredOnReach) continue;
+            if (!step.requiredOnReach && (step.kind != StepKind::Loop ||
+                graph.loops[step.index].plan.schedule == LoopSchedule::Skip)) continue;
             switch (step.kind) {
                 case StepKind::Check: {
                     const auto& ob = graph.obligations.at(step.index);
@@ -749,12 +916,16 @@ private:
                     const auto& path = graph.regions[frame.region].returns.at(step.index);
                     account(path.statement->offset);
                     auto* result = request(frame, *path.value);
-                    frame.returns.emplace_back(ir.GetInsertBlock(), result);
-                    jump(frame.exit);
+                    if (!live()) return;
+                    auto* owner = &frame;
+                    while (owner->iteration) owner = owner->caller;
+                    owner->returns.emplace_back(ir.GetInsertBlock(), result);
+                    jump(owner->exit);
                     return;
                 }
                 case StepKind::Branch: {
                     auto* test = request(frame, *graph.controls[step.index].condition);
+                    if (!live()) return;
                     auto* yes = block("code.then");
                     auto* no = block("code.else");
                     auto* join = block("code.next");
@@ -773,11 +944,12 @@ private:
                     break;
                 }
                 case StepKind::Loop:
-                    throw CodegenDiagnostic{"unsupported demanded Code loop",
-                                            graph.loops[step.index].statement->offset};
+                    codeLoop(frame, step.index);
+                    break;
                 case StepKind::Eager:
                     throw CodegenDiagnostic{"unexpected ordinary step inside Code"};
             }
+            if (!live()) return;
         }
         if (control.next) flow(frame, *control.next);
     }
@@ -796,7 +968,12 @@ private:
         } else {
             frame.exit = block("code.return");
             flow(frame, region.entry);
-            if (live() || frame.returns.empty())
+            if (frame.returns.empty() && !live()) {
+                frame.exit->eraseFromParent();
+                --depth;
+                return nullptr;
+            }
+            if (live())
                 throw CodegenDiagnostic{"missing Code return", n.expr->offset};
             ir.SetInsertPoint(frame.exit);
             if (frame.returns.size() == 1) {

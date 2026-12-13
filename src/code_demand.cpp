@@ -740,24 +740,15 @@ static bool attachEvidence(CodeDemandGraph& graph, const Program& program,
     return complete;
 }
 
+void planCodeLoops(CodeDemandResult& result);
+
 CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& sema,
                                    const FactAnalysisResult& facts, CodeDemandOptions options) {
     auto result = analyze(parsed, sema, facts, options);
     if (result.graph) {
         result.verification = attachEvidence(*result.graph, parsed.program, facts)
                                   ? CodeVerification::Verified : CodeVerification::Pending;
-        const auto& g = *result.graph;
-        result.lowering = CodeLowering::Supported;
-        for (LoopId i = 0; i < g.loops.size(); ++i) {
-            const auto& loop = g.loops[i];
-            if (g.demanded.loops[i] &&
-                g.regions[g.controls[loop.entry].region].kind != RegionKind::Ordinary) {
-                result.lowering = CodeLowering::Unsupported;
-                result.diagnostic = "lowering a demanded Code loop is not supported yet";
-                result.offset = loop.statement->offset;
-                break;
-            }
-        }
+        planCodeLoops(result);
     }
     return result;
 }

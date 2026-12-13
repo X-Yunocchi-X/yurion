@@ -950,7 +950,13 @@ void testVerificationBoundary() {
     CHECK(analyzeCodeDemand(loop.parsed, loop.sema, loop.facts).lowering == CodeLowering::Supported);
     auto checkedLoop = analyzeCodeDemand(loop.parsed, loop.sema, loop.facts, {true});
     CHECK(checkedLoop.verification == CodeVerification::Verified);
-    CHECK(checkedLoop.lowering == CodeLowering::Unsupported && checkedLoop.offset > 0);
+    CHECK(checkedLoop.lowering == CodeLowering::Supported);
+    CHECK(checkedLoop.graph->loops.front().plan.schedule == LoopSchedule::Control);
+    Pipeline cycle("func host() i32 { return code { var x = 0; var y = 1; "
+                   "for i in 0..4 { let old = x; x = y; y = old; } return x; }; }");
+    auto unsupported = analyzeCodeDemand(cycle.parsed, cycle.sema, cycle.facts);
+    CHECK(unsupported.verification == CodeVerification::Verified);
+    CHECK(unsupported.lowering == CodeLowering::Unsupported && unsupported.offset > 0);
     Pipeline bad("code func f() i32 { prove false; return 1; }");
     auto strict = analyzeCodeDemand(bad.parsed, bad.sema, bad.facts);
     CHECK(strict.verification == CodeVerification::Failed && !strict.graph);
