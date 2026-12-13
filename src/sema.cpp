@@ -199,6 +199,11 @@ private:
                 paramTypes.push_back(pType);
             }
 
+            if (fn.name == "clamp") {
+                addError("cannot redefine built-in function 'clamp'", fn.offset);
+                continue;
+            }
+
             if (functionNameToIndex_.find(fn.name) != functionNameToIndex_.end()) {
                 addError("duplicate function declaration '" + std::string(fn.name) + "'", fn.offset);
                 continue;
@@ -290,7 +295,15 @@ private:
 
         for (const ContractClause& clause : fn.contracts) {
             if (clause.kind == ContractClauseKind::Requires) {
+                if (fn.isExported) {
+                    addError("'export' function '" + std::string(fn.name) +
+                                 "' cannot declare 'requires'; establish external preconditions via "
+                                 "'assert', 'trustme', 'clamp', or control flow",
+                             clause.offset);
+                }
+                ++inContractPredicateDepth_;
                 const ExprType predType = analyzeExpr(*clause.predicate);
+                --inContractPredicateDepth_;
                 markMaterializedIfCode(*clause.predicate, predType);
                 if (predType.base != Type::Error && predType.base != Type::Bool) {
                     addError("'requires' predicate must have type 'bool', got '" +
@@ -324,7 +337,9 @@ private:
                 }
             }
 
+            ++inContractPredicateDepth_;
             const ExprType predType = analyzeExpr(*clause.predicate);
+            --inContractPredicateDepth_;
             markMaterializedIfCode(*clause.predicate, predType);
             if (predType.base != Type::Error && predType.base != Type::Bool) {
                 addError("'ensures' predicate must have type 'bool', got '" +
@@ -395,7 +410,9 @@ private:
     }
 
     void analyzeContractStmt(const ContractStmt& stmt) {
+        ++inContractPredicateDepth_;
         const ExprType predType = analyzeExpr(*stmt.predicate);
+        --inContractPredicateDepth_;
         markMaterializedIfCode(*stmt.predicate, predType);
         if (predType.base != Type::Error && predType.base != Type::Bool) {
             const char* kw = "prove";
@@ -776,6 +793,9 @@ private:
     Type analyzeIntegerLiteral(const IntegerExpr& expr,
                                bool isNegated,
                                std::optional<std::int32_t>* outValue = nullptr) {
+        if (inContractPredicateDepth_ > 0 && outValue == nullptr) {
+            return Type::I32;
+        }
         std::uint64_t magnitude = 0;
         const std::uint64_t limit = isNegated ? kMinI32Magnitude : kMaxI32Magnitude;
         if (!parseDecimalMagnitude(expr.rawText, limit, magnitude)) {
@@ -1046,7 +1066,73 @@ private:
         return recordExpr(expr, ExprType{Type::Error, outKind});
     }
 
+    ExprType analyzeBuiltinClamp(const CallExpr& call) {
+        const ValueKind outKind = inCodeContext() ? ValueKind::Code : ValueKind::Value;
+        result_.builtinClamps.insert(&call);
+
+        if (call.args.size() != 2) {
+            addError("built-in 'clamp' expects 2 arguments (value, range), got " +
+                         std::to_string(call.args.size()),
+                     call.offset);
+            for (const auto& arg : call.args) {
+                if (const auto* range = dynamic_cast<const RangeExpr*>(arg.get())) {
+                    (void)analyzeExpr(*range->start);
+                    (void)analyzeExpr(*range->end);
+                } else {
+                    (void)analyzeExpr(*arg);
+                }
+            }
+            return recordExpr(call, ExprType{Type::Error, outKind});
+        }
+
+        const ExprType valType = analyzeExpr(*call.args[0]);
+        markMaterializedIfCode(*call.args[0], valType);
+
+        bool hasErr = (valType.base == Type::Error);
+        if (valType.base != Type::Error && valType.base != Type::I32) {
+            addError("built-in 'clamp' expects 'i32' value as first argument, got '" +
+                         std::string(typeName(valType.base)) + "'",
+                     call.args[0]->offset);
+            hasErr = true;
+        }
+
+        const auto* range = dynamic_cast<const RangeExpr*>(call.args[1].get());
+        if (!range) {
+            (void)analyzeExpr(*call.args[1]);
+            addError("built-in 'clamp' expects a range (start..end or start..=end) as second argument",
+                     call.args[1]->offset);
+            return recordExpr(call, ExprType{Type::Error, outKind});
+        }
+
+        const ExprType startType = analyzeExpr(*range->start);
+        const ExprType endType = analyzeExpr(*range->end);
+        markMaterializedIfCode(*range->start, startType);
+        markMaterializedIfCode(*range->end, endType);
+
+        if (startType.base == Type::Error || endType.base == Type::Error) {
+            hasErr = true;
+        }
+        if (startType.base != Type::Error && startType.base != Type::I32) {
+            addError("clamp range start must have type 'i32', got '" +
+                         std::string(typeName(startType.base)) + "'",
+                     range->start->offset);
+            hasErr = true;
+        }
+        if (endType.base != Type::Error && endType.base != Type::I32) {
+            addError("clamp range end must have type 'i32', got '" +
+                         std::string(typeName(endType.base)) + "'",
+                     range->end->offset);
+            hasErr = true;
+        }
+
+        return recordExpr(call, ExprType{hasErr ? Type::Error : Type::I32, outKind});
+    }
+
     ExprType analyzeCallExpr(const CallExpr& call) {
+        if (call.callee == "clamp") {
+            return analyzeBuiltinClamp(call);
+        }
+
         const auto it = functionNameToIndex_.find(call.callee);
         if (it == functionNameToIndex_.end()) {
             addError("call to undeclared function '" + std::string(call.callee) + "'", call.offset);
@@ -1154,6 +1240,7 @@ private:
     std::vector<std::size_t> codeBaseScopeDepths_;
     std::optional<std::size_t> currentFunctionIndex_;
     bool currentFunctionIsCode_ = false;
+    int inContractPredicateDepth_ = 0;
     std::vector<std::vector<std::pair<std::size_t, std::size_t>>> codeCallGraph_;
     SemaResult result_;
 };

@@ -436,19 +436,34 @@ void testContractsRangesAndChainedComparisons() {
         }
     }
 
-    // 3) Inclusive range in for-in loop
+    // 3) Inclusive range in for-in loop and built-in clamp calls (direct & arrow form)
     {
         const std::string source =
-            "func sum() i32 {\n"
-            "    var s = 0;\n"
+            "func sum(x: i32) i32 {\n"
+            "    var s = clamp(x, 0..100);\n"
+            "    let t = x -> clamp(0..=100);\n"
             "    for i in 0..=10 { s += i; }\n"
-            "    return s;\n"
+            "    return s + t;\n"
             "}\n";
         const ParseResult res = parseSource(source);
         CHECK(res.ok());
         if (res.ok()) {
-            const auto* loop =
-                dynamic_cast<const ForInStmt*>(res.program.functions[0].body->statements[1].get());
+            const auto& stmts = res.program.functions[0].body->statements;
+            const auto* sDecl = dynamic_cast<const VarDeclStmt*>(stmts[0].get());
+            const auto* c1 = sDecl ? dynamic_cast<const CallExpr*>(sDecl->initializer.get()) : nullptr;
+            CHECK(c1 != nullptr && c1->callee == "clamp" && c1->args.size() == 2);
+            const auto* r1 =
+                (c1 && c1->args.size() == 2) ? dynamic_cast<const RangeExpr*>(c1->args[1].get()) : nullptr;
+            CHECK(r1 != nullptr && !r1->isInclusive);
+
+            const auto* tDecl = dynamic_cast<const VarDeclStmt*>(stmts[1].get());
+            const auto* c2 = tDecl ? dynamic_cast<const CallExpr*>(tDecl->initializer.get()) : nullptr;
+            CHECK(c2 != nullptr && c2->callee == "clamp" && c2->isArrowCall && c2->args.size() == 2);
+            const auto* r2 =
+                (c2 && c2->args.size() == 2) ? dynamic_cast<const RangeExpr*>(c2->args[1].get()) : nullptr;
+            CHECK(r2 != nullptr && r2->isInclusive);
+
+            const auto* loop = dynamic_cast<const ForInStmt*>(stmts[2].get());
             const auto* range =
                 loop ? dynamic_cast<const RangeExpr*>(loop->iterable.get()) : nullptr;
             CHECK(range != nullptr && range->isInclusive);

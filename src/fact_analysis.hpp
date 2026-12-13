@@ -5,6 +5,7 @@
 #include "sema.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -15,6 +16,30 @@ namespace yurion {
 enum class ArithmeticMode {
     CheckedFixedWidth,
     ExactMath,
+};
+
+// Lightweight conservative bitmask tracking where a fact originated.
+// Once `Trusted` (from `trustme`) enters a derivation, it is preserved across
+// assignments, arithmetic, joins, and interprocedural propagation.
+using FactOriginMask = std::uint32_t;
+
+namespace FactOrigin {
+constexpr FactOriginMask None     = 0;
+constexpr FactOriginMask Type     = 1U << 0;
+constexpr FactOriginMask Constant = 1U << 1;
+constexpr FactOriginMask Derived  = 1U << 2;
+constexpr FactOriginMask Branch   = 1U << 3;
+constexpr FactOriginMask Requires = 1U << 4;
+constexpr FactOriginMask Ensures  = 1U << 5;
+constexpr FactOriginMask Assert   = 1U << 6;
+constexpr FactOriginMask Trusted  = 1U << 7;
+}  // namespace FactOrigin
+
+struct TrackedValue {
+    AbstractValue value;
+    FactOriginMask origins = FactOrigin::None;
+
+    bool operator==(const TrackedValue& other) const = default;
 };
 
 enum class FactDiagnosticKind {
@@ -29,7 +54,34 @@ struct FactDiagnostic {
     std::size_t offset = 0;
 };
 
-// Flow-sensitive abstract state mapping Sema SymbolIds to AbstractValues.
+enum class ObligationKind {
+    RequiresCheck,
+    EnsuresCheck,
+    ProveCheck,
+    AssertCheck,
+    TrustmeCheck,
+};
+
+enum class ObligationStatus {
+    Proven,           // Statically proven; runtime check can be omitted.
+    RuntimeRequired,  // Unknown for `assert`; runtime check must be preserved.
+    AlwaysFails,      // Disproven for `assert`; guaranteed runtime panic.
+    TrustUnchecked,   // Non-contradicted `trustme`; omitted normally, checked in --check-trust.
+    Failed,           // Compile-time verification failure.
+};
+
+struct VerificationObligation {
+    ObligationKind kind = ObligationKind::ProveCheck;
+    ObligationStatus status = ObligationStatus::Failed;
+    const Expr* predicate = nullptr;
+    const Stmt* stmt = nullptr;
+    const CallExpr* call = nullptr;
+    const FunctionDecl* fn = nullptr;
+    FactOriginMask dependencyOrigins = FactOrigin::None;
+    std::size_t offset = 0;
+};
+
+// Flow-sensitive abstract state mapping Sema SymbolIds to TrackedValues.
 class AbstractState {
 public:
     static AbstractState reachable();
@@ -40,12 +92,18 @@ public:
 
     // Returns Bottom if unreachable, stored fact if present, or conservative Top for `type`.
     AbstractValue get(SymbolId id, Type type) const;
+    TrackedValue getTracked(SymbolId id, Type type) const;
+    FactOriginMask getOrigins(SymbolId id, Type type) const;
 
     // Replaces any previous fact for `id`. Setting a Bottom value marks the state unreachable.
-    void set(SymbolId id, AbstractValue value);
+    void set(SymbolId id, AbstractValue value, FactOriginMask origins = FactOrigin::Derived);
+    void setTracked(SymbolId id, TrackedValue tracked);
 
-    // Intersects `value` with the existing fact for `id`. If empty, marks the state unreachable.
-    void refine(SymbolId id, Type type, const AbstractValue& constraint);
+    // Intersects `value` with the existing fact for `id`, merging `addedOrigins`.
+    void refine(SymbolId id,
+                Type type,
+                const AbstractValue& constraint,
+                FactOriginMask addedOrigins = FactOrigin::Branch);
 
     // Removes a binding (reverts it to conservative Top).
     void clear(SymbolId id);
@@ -62,16 +120,18 @@ private:
     explicit AbstractState(bool isReachable) : reachable_(isReachable) {}
 
     bool reachable_ = true;
-    std::unordered_map<SymbolId, AbstractValue> bindings_;
+    std::unordered_map<SymbolId, TrackedValue> bindings_;
 };
 
-// Independent output of flow-sensitive Fact Analysis.
+// Independent output of flow-sensitive Fact Analysis and Contract Verification.
 // Borrows non-owning AST node pointers from ParseResult; callers must keep
 // ParseResult and SemaResult alive while reading these side tables.
 struct FactAnalysisResult {
     std::vector<FactDiagnostic> diagnostics;
+    std::vector<VerificationObligation> obligations;
 
     std::unordered_map<const Expr*, AbstractValue> exprValues;
+    std::unordered_map<const Expr*, FactOriginMask> exprOrigins;
     std::unordered_map<const Expr*, SafetyResult> exprSafety;
     std::unordered_map<const Expr*, CheckedIntResult> checkedExprResults;
 
@@ -79,11 +139,13 @@ struct FactAnalysisResult {
     std::unordered_map<const Stmt*, bool> stmtReachable;
 
     std::unordered_map<const FunctionDecl*, AbstractValue> functionReturnValues;
+    std::unordered_map<const FunctionDecl*, bool> ensuresVerified;
 
     bool hasErrors() const;
 };
 
-// Runs flow-sensitive fact analysis on a successfully parsed and type-checked program.
+// Runs flow-sensitive fact analysis and modular contract verification on a
+// successfully parsed and type-checked program.
 FactAnalysisResult analyzeFacts(const ParseResult& parseResult, const SemaResult& semaResult);
 
 }  // namespace yurion

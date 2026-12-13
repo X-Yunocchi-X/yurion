@@ -550,14 +550,14 @@ void testContractsValidCasesAndMetadata() {
         "}\n"
         "\n"
         "export func runSquare(x: i32) i32\n"
-        "    requires x in 0..100\n"
         "    ensures result in 0..=9801\n"
         "{\n"
         "    var result = 0;\n"
         "    code let cond = x in 0..100;\n"
         "    assert cond;\n"
         "    {\n"
-        "        let v = square(x);\n"
+        "        let clamped = x -> clamp(0..100);\n"
+        "        let v = square(clamped);\n"
         "        trustme 0 <= v <= 9801;\n"
         "        result = v;\n"
         "    }\n"
@@ -647,6 +647,19 @@ void testContractsNegativeCases() {
 
     // 8) Chained comparison requires i32 operands.
     CHECK(!analyzeSource("func f(x: i32) bool { return 0 <= true < x; }").ok());
+
+    // 9) `export` function cannot declare `requires`.
+    {
+        const SemaResult res =
+            analyzeSource("export func bad(x: i32) i32 requires x > 0 { return x; }");
+        CHECK(!res.ok());
+        CHECK(hasErrorContaining(res, "cannot declare 'requires'"));
+    }
+
+    // 10) Built-in `clamp` type checking and redefinition rejection.
+    CHECK(!analyzeSource("func clamp(x: i32) i32 { return x; }").ok());
+    CHECK(!analyzeSource("func f(x: i32) i32 { return clamp(x, 10); }").ok());
+    CHECK(!analyzeSource("func f(b: bool) i32 { return clamp(b, 0..10); }").ok());
 }
 
 }  // namespace

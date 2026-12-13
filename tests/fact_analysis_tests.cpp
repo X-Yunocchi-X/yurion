@@ -324,7 +324,7 @@ void testConservativeLoopsUnsupportedOpsAndContracts() {
         "    return acc;\n"
         "}\n");
 
-    CHECK(p.parsed.ok() && p.sema.ok());
+    CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
     const auto& fn = p.parsed.program.functions[0];
     const auto& stmts = fn.body->statements;
 
@@ -346,8 +346,14 @@ void testConservativeLoopsUnsupportedOpsAndContracts() {
         }
     }
 
-    // Unverified contracts must emit explicit notes and must NOT be silently treated as verified.
-    CHECK(p.facts.diagnostics.size() >= 2);
+    // `requires x in 0..10` established x in [0, 9], so `prove x >= 0;` is statically Proven.
+    bool sawProven = false;
+    for (const auto& ob : p.facts.obligations) {
+        if (ob.kind == ObligationKind::ProveCheck && ob.status == ObligationStatus::Proven) {
+            sawProven = true;
+        }
+    }
+    CHECK(sawProven);
 }
 
 void testCodeLetReachabilityAndRefinementPurity() {
@@ -445,6 +451,240 @@ void testCodeLetReachabilityAndRefinementPurity() {
     }
 }
 
+void testInterproceduralRequiresEnsuresAndForwardCalls() {
+    // Forward call + multi-level propagation: `entry` -> `mid` -> `square`, with multiple contracts.
+    {
+        Pipeline p(
+            "export func entry(raw: i32) i32\n"
+            "    ensures result in 1..=9802\n"
+            "{\n"
+            "    let x = raw -> clamp(0..100);\n"
+            "    let r = mid(x);\n"
+            "    prove r in 1..=9802;\n"
+            "    return r;\n"
+            "}\n"
+            "code func mid(v: i32) i32\n"
+            "    requires v >= 0\n"
+            "    requires v < 100\n"
+            "    ensures result >= 1\n"
+            "    ensures result <= 9802\n"
+            "{\n"
+            "    let s = square(v);\n"
+            "    return s + 1;\n"
+            "}\n"
+            "code func square(x: i32) i32\n"
+            "    requires x in 0..100\n"
+            "    ensures result in 0..=9801\n"
+            "{\n"
+            "    let y = x * x;\n"
+            "    prove y >= 0;\n"
+            "    return y;\n"
+            "}\n");
+
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        CHECK(p.facts.ensuresVerified.at(&p.parsed.program.functions[0]) == true);
+        CHECK(p.facts.ensuresVerified.at(&p.parsed.program.functions[1]) == true);
+        CHECK(p.facts.ensuresVerified.at(&p.parsed.program.functions[2]) == true);
+    }
+
+    // Call site `requires` failure: Unknown and Disproven both produce compile errors.
+    {
+        Pipeline pUnknown(
+            "code func sq(x: i32) i32 requires x in 0..100 { return x * x; }\n"
+            "func bad(x: i32) i32 { return sq(x); }\n");
+        CHECK(pUnknown.parsed.ok() && pUnknown.sema.ok() && pUnknown.facts.hasErrors());
+
+        Pipeline pDisproven(
+            "code func sq(x: i32) i32 requires x in 0..100 { return x * x; }\n"
+            "func bad() i32 { return sq(-5); }\n");
+        CHECK(pDisproven.parsed.ok() && pDisproven.sema.ok() && pDisproven.facts.hasErrors());
+    }
+
+    // Multiple return paths: if ONE return path violates `ensures`, verification must fail.
+    {
+        Pipeline p(
+            "func multiRet(c: bool) i32\n"
+            "    ensures result >= 0\n"
+            "{\n"
+            "    if c {\n"
+            "        return 10;\n"
+            "    }\n"
+            "    return -1;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && p.facts.hasErrors());
+        CHECK(p.facts.ensuresVerified.at(&p.parsed.program.functions[0]) == false);
+    }
+}
+
+void testAssertTrustmeProvenanceAndExactMath() {
+    // 1) `assert` and `trustme` establish facts enabling ProvenSafe checked arithmetic,
+    //    while preserving FactOrigin::Trusted across derivations & calls.
+    {
+        Pipeline p(
+            "code func doubleSmall(v: i32) i32\n"
+            "    requires v in 0..100\n"
+            "    ensures result in 0..=198\n"
+            "{\n"
+            "    return v * 2;\n"
+            "}\n"
+            "export func useAssertAndTrust(a: i32, b: i32) i32 {\n"
+            "    assert a in 0..100;\n"
+            "    let a2 = a * 2;\n"
+            "    trustme b in 0..100;\n"
+            "    let b2 = doubleSmall(b);\n"
+            "    let sum = a2 + b2;\n"
+            "    return sum;\n"
+            "}\n");
+
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto& fn = p.parsed.program.functions[1];
+        const auto* a2Decl = dynamic_cast<const VarDeclStmt*>(fn.body->statements[1].get());
+        const auto* b2Decl = dynamic_cast<const VarDeclStmt*>(fn.body->statements[3].get());
+        const auto* sumDecl = dynamic_cast<const VarDeclStmt*>(fn.body->statements[4].get());
+        CHECK(a2Decl && p.facts.exprSafety.at(a2Decl->initializer.get()) == SafetyResult::ProvenSafe);
+        CHECK(sumDecl && p.facts.exprSafety.at(sumDecl->initializer.get()) == SafetyResult::ProvenSafe);
+
+        // `b2` and `sum` must retain `FactOrigin::Trusted`!
+        CHECK(b2Decl && (p.facts.exprOrigins.at(b2Decl->initializer.get()) & FactOrigin::Trusted) != 0);
+        CHECK(sumDecl && (p.facts.exprOrigins.at(sumDecl->initializer.get()) & FactOrigin::Trusted) != 0);
+
+        // Verify AssertCheck is RuntimeRequired and TrustmeCheck is TrustUnchecked.
+        bool sawRuntimeAssert = false;
+        bool sawTrustUnchecked = false;
+        for (const auto& ob : p.facts.obligations) {
+            if (ob.kind == ObligationKind::AssertCheck && ob.status == ObligationStatus::RuntimeRequired) {
+                sawRuntimeAssert = true;
+            }
+            if (ob.kind == ObligationKind::TrustmeCheck && ob.status == ObligationStatus::TrustUnchecked) {
+                sawTrustUnchecked = true;
+            }
+        }
+        CHECK(sawRuntimeAssert);
+        CHECK(sawTrustUnchecked);
+    }
+
+    // 2) Statically contradicted `trustme` is a compile error; `assert` Proven is eliminable.
+    {
+        Pipeline pBadTrust(
+            "func f() i32 {\n"
+            "    let x = 10;\n"
+            "    trustme x < 0;\n"
+            "    return x;\n"
+            "}\n");
+        CHECK(pBadTrust.parsed.ok() && pBadTrust.sema.ok() && pBadTrust.facts.hasErrors());
+
+        Pipeline pProvenAssert(
+            "func f() i32 {\n"
+            "    let x = 10;\n"
+            "    assert x == 10;\n"
+            "    return x;\n"
+            "}\n");
+        CHECK(pProvenAssert.parsed.ok() && pProvenAssert.sema.ok() && !pProvenAssert.facts.hasErrors());
+        bool sawProvenAssert = false;
+        for (const auto& ob : pProvenAssert.facts.obligations) {
+            if (ob.kind == ObligationKind::AssertCheck && ob.status == ObligationStatus::Proven) {
+                sawProvenAssert = true;
+            }
+        }
+        CHECK(sawProvenAssert);
+    }
+
+    // 3) ExactMath vs. Machine Checked arithmetic difference + math short-circuiting.
+    {
+        Pipeline p(
+            "func mathVsMachine(x: i32) i32\n"
+            "    requires x >= 0 && x <= 2147483647\n"
+            "{\n"
+            "    prove x + 1 <= 2147483648;\n"
+            "    prove x < 0 || x + 1 >= 1;\n"
+            "    let y = x + 1;\n"
+            "    return y;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto* yDecl =
+            dynamic_cast<const VarDeclStmt*>(p.parsed.program.functions[0].body->statements[2].get());
+        // In ExactMath `x + 1 <= 2147483648` is Proven, but machine `let y = x + 1` is STILL Unknown!
+        CHECK(yDecl && p.facts.exprSafety.at(yDecl->initializer.get()) == SafetyResult::Unknown);
+    }
+}
+
+void testClampBoundsCyclicContractsAndCodeObligations() {
+    // 1) Clamp half-open, closed, input overflow NOT masked, invalid/dynamic ranges rejected.
+    {
+        Pipeline pValid(
+            "func f(x: i32) i32 {\n"
+            "    let a = clamp(x, 0..100);\n"
+            "    let b = x -> clamp(0..=100);\n"
+            "    let c = clamp(x + 1, 0..10);\n"
+            "    prove a in 0..=99;\n"
+            "    prove b in 0..=100;\n"
+            "    return a + b + c;\n"
+            "}\n");
+        CHECK(pValid.parsed.ok() && pValid.sema.ok() && !pValid.facts.hasErrors());
+        const auto* cDecl =
+            dynamic_cast<const VarDeclStmt*>(pValid.parsed.program.functions[0].body->statements[2].get());
+        const auto* cCall = cDecl ? dynamic_cast<const CallExpr*>(cDecl->initializer.get()) : nullptr;
+        // `clamp(x + 1, 0..10)` must NOT mask `x + 1`'s Unknown overflow safety!
+        CHECK(cCall && pValid.facts.exprSafety.at(cCall->args[0].get()) == SafetyResult::Unknown);
+
+        Pipeline pEmptyRange("func f(x: i32) i32 { return clamp(x, 10..10); }");
+        CHECK(pEmptyRange.parsed.ok() && pEmptyRange.sema.ok() && pEmptyRange.facts.hasErrors());
+
+        Pipeline pDynamicRange("func f(x: i32, hi: i32) i32 { return clamp(x, 0..hi); }");
+        CHECK(pDynamicRange.parsed.ok() && pDynamicRange.sema.ok() && pDynamicRange.facts.hasErrors());
+    }
+
+    // 2) Cyclic recursive function's `ensures` must NOT be blindly trusted.
+    {
+        Pipeline pCycle(
+            "func rec(n: i32) i32\n"
+            "    ensures result >= 0\n"
+            "{\n"
+            "    if n <= 0 {\n"
+            "        return 0;\n"
+            "    }\n"
+            "    return rec(n - 1);\n"
+            "}\n");
+        CHECK(pCycle.parsed.ok() && pCycle.sema.ok() && pCycle.facts.hasErrors());
+        CHECK(pCycle.facts.ensuresVerified.at(&pCycle.parsed.program.functions[0]) == false);
+    }
+
+    // 3) Unsupported operator inside contract (`x / y`) cannot be proven.
+    {
+        Pipeline pUnsup(
+            "func f(x: i32, y: i32) i32 {\n"
+            "    prove x / y >= 0;\n"
+            "    return x;\n"
+            "}\n");
+        CHECK(pUnsup.parsed.ok() && pUnsup.sema.ok() && pUnsup.facts.hasErrors());
+    }
+
+    // 4) Code block `assert` obligation recorded without leaking internal facts to outer statements.
+    {
+        Pipeline pCodeOb(
+            "func f(x: i32) i32 {\n"
+            "    code let task = {\n"
+            "        assert x in 0..100;\n"
+            "        return x * 2;\n"
+            "    };\n"
+            "    let outer = x * 2;\n"
+            "    return outer;\n"
+            "}\n");
+        CHECK(pCodeOb.parsed.ok() && pCodeOb.sema.ok() && !pCodeOb.facts.hasErrors());
+        // `outer = x * 2` must NOT use the undemanded Code block's `assert x in 0..100;`!
+        const auto* outerDecl =
+            dynamic_cast<const VarDeclStmt*>(pCodeOb.parsed.program.functions[0].body->statements[1].get());
+        CHECK(outerDecl && pCodeOb.facts.exprSafety.at(outerDecl->initializer.get()) == SafetyResult::Unknown);
+        bool sawAssertInCode = false;
+        for (const auto& ob : pCodeOb.facts.obligations) {
+            if (ob.kind == ObligationKind::AssertCheck && ob.status == ObligationStatus::RuntimeRequired) {
+                sawAssertInCode = true;
+            }
+        }
+        CHECK(sawAssertInCode);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -455,6 +695,9 @@ int main() {
     testShortCircuitAndChainedComparisons();
     testConservativeLoopsUnsupportedOpsAndContracts();
     testCodeLetReachabilityAndRefinementPurity();
+    testInterproceduralRequiresEnsuresAndForwardCalls();
+    testAssertTrustmeProvenanceAndExactMath();
+    testClampBoundsCyclicContractsAndCodeObligations();
 
     if (gFailures != 0) {
         std::cerr << "fact_analysis_tests failed with " << gFailures << " failure(s).\n";

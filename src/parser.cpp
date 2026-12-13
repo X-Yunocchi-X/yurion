@@ -705,6 +705,17 @@ private:
                 if (!arg) {
                     return nullptr;
                 }
+                if (calleeTok.lexeme == "clamp" &&
+                    (peek().kind == TokenKind::DotDot || peek().kind == TokenKind::DotDotEqual)) {
+                    const bool inclusive = (peek().kind == TokenKind::DotDotEqual);
+                    const std::size_t rangeOffset = advance().offset;
+                    auto endExpr = parseExpr();
+                    if (!endExpr) {
+                        return nullptr;
+                    }
+                    arg = std::make_unique<RangeExpr>(
+                        std::move(arg), std::move(endExpr), rangeOffset, inclusive);
+                }
                 args.push_back(std::move(arg));
 
                 if (!match(TokenKind::Comma)) {
