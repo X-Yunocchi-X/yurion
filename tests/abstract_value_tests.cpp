@@ -208,6 +208,20 @@ void testLatticeAlgebraicProperties() {
     CHECK(joinedInt.has_value() && joinedInt->asInt() == IntInterval::closed(0, 10));
     CHECK(!AbstractValue::join(v1, vb).has_value());
     CHECK(!AbstractValue::meet(v1, vb).has_value());
+
+    // IntInterval widening and narrowing (both unbounded and i32Full-clamped).
+    const IntInterval i32Lim = IntInterval::i32Full();
+    CHECK(IntInterval::widen(IntInterval::closed(0, 5), IntInterval::closed(0, 6), i32Lim) ==
+          IntInterval::closed(0, std::numeric_limits<std::int32_t>::max()));
+    CHECK(IntInterval::widen(IntInterval::closed(0, 5), IntInterval::closed(-1, 5), i32Lim) ==
+          IntInterval::closed(std::numeric_limits<std::int32_t>::min(), 5));
+    CHECK(IntInterval::widen(IntInterval::closed(0, 5), IntInterval::closed(0, 6)) ==
+          IntInterval::range(MathInt(0), std::nullopt));
+    CHECK(IntInterval::narrow(IntInterval::closed(0, std::numeric_limits<std::int32_t>::max()),
+                              IntInterval::closed(0, 10),
+                              i32Lim) == IntInterval::closed(0, 10));
+    CHECK(IntInterval::narrow(IntInterval::range(MathInt(0), std::nullopt),
+                              IntInterval::closed(0, 10)) == IntInterval::closed(0, 10));
 }
 
 void testProofAndCheckedSafety() {

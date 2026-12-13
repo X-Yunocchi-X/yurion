@@ -375,6 +375,57 @@ IntInterval IntInterval::intersect(const IntInterval& a, const IntInterval& b) {
     return meet(a, b);
 }
 
+IntInterval IntInterval::widen(const IntInterval& prev,
+                               const IntInterval& next,
+                               const IntInterval& limit) {
+    if (prev.isBottom_) return next;
+    if (next.isBottom_) return prev;
+
+    std::optional<MathInt> lo = prev.lower_;
+    if (!next.lower_.has_value()) {
+        lo = limit.lower_;
+    } else if (prev.lower_.has_value() && *next.lower_ < *prev.lower_) {
+        lo = limit.lower_;
+        if (lo.has_value() && *next.lower_ < *lo) {
+            lo = std::nullopt;
+        }
+    }
+
+    std::optional<MathInt> hi = prev.upper_;
+    if (!next.upper_.has_value()) {
+        hi = limit.upper_;
+    } else if (prev.upper_.has_value() && *next.upper_ > *prev.upper_) {
+        hi = limit.upper_;
+        if (hi.has_value() && *next.upper_ > *hi) {
+            hi = std::nullopt;
+        }
+    }
+
+    return range(std::move(lo), std::move(hi));
+}
+
+IntInterval IntInterval::narrow(const IntInterval& prev,
+                                const IntInterval& next,
+                                const IntInterval& limit) {
+    if (prev.isBottom_ || next.isBottom_) return bottom();
+
+    std::optional<MathInt> lo = prev.lower_;
+    const bool prevLoAtLimit = !prev.lower_.has_value() ||
+                               (limit.lower_.has_value() && *prev.lower_ == *limit.lower_);
+    if (prevLoAtLimit && next.lower_.has_value()) {
+        lo = *next.lower_;
+    }
+
+    std::optional<MathInt> hi = prev.upper_;
+    const bool prevHiAtLimit = !prev.upper_.has_value() ||
+                               (limit.upper_.has_value() && *prev.upper_ == *limit.upper_);
+    if (prevHiAtLimit && next.upper_.has_value()) {
+        hi = *next.upper_;
+    }
+
+    return range(std::move(lo), std::move(hi));
+}
+
 IntInterval IntInterval::neg(const IntInterval& a) {
     if (a.isBottom_) return bottom();
 

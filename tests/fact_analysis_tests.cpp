@@ -28,11 +28,11 @@ struct Pipeline {
     SemaResult sema;
     FactAnalysisResult facts;
 
-    explicit Pipeline(std::string src) : source(std::move(src)) {
+    explicit Pipeline(std::string src, LoopAnalysisBudget budget = {}) : source(std::move(src)) {
         lexed = lex(source);
         parsed = parse(lexed);
         sema = analyze(parsed);
-        facts = analyzeFacts(parsed, sema);
+        facts = analyzeFacts(parsed, sema, budget);
     }
 };
 
@@ -422,7 +422,9 @@ void testCodeLetReachabilityAndRefinementPurity() {
             const CheckedIntResult& chk = p.facts.checkedExprResults.at(addExpr);
             CHECK(chk.safety == SafetyResult::Unknown);
             CHECK(chk.safety == p.facts.exprSafety.at(addExpr));
-            CHECK(chk.exactMathRange == IntInterval::closed(-2147483647LL, 2147483648LL));
+            // With Y011-D fixpoint + widening, `i` converges to [0, INT_MAX], so `i + 1`
+            // has exactMathRange [1, INT_MAX + 1] (still Unknown due to upper bound overflow).
+            CHECK(chk.exactMathRange == IntInterval::closed(1, 2147483648LL));
         }
     }
 
@@ -746,6 +748,213 @@ void testContractSoundnessFixes() {
     }
 }
 
+void testLoopFixpointWideningNarrowingAndContracts() {
+    // 1) Constant-bound condition loop: widening + narrowing + exit refinement proves `i == 10`
+    //    and `i++` ProvenSafe, while preserving unmodified outer variable `k == 7`.
+    {
+        Pipeline p(
+            "func countTo10() i32\n"
+            "    ensures result == 17\n"
+            "{\n"
+            "    let k = 7;\n"
+            "    var i = 0;\n"
+            "    for i < 10 {\n"
+            "        prove i in 0..10;\n"
+            "        i++;\n"
+            "    }\n"
+            "    prove i == 10;\n"
+            "    prove k == 7;\n"
+            "    return i + k;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto& fn = p.parsed.program.functions[0];
+        const auto* loop = dynamic_cast<const ForCondStmt*>(fn.body->statements[2].get());
+        CHECK(loop != nullptr);
+        if (loop) {
+            const auto* inc = dynamic_cast<const IncDecStmt*>(loop->body->statements[1].get());
+            CHECK(inc && p.facts.stmtSafety.at(inc) == SafetyResult::ProvenSafe);
+        }
+        // Verify prove inside loop was recorded ONCE (not duplicated by fixpoint iterations).
+        int proveCount = 0;
+        for (const auto& ob : p.facts.obligations) {
+            if (ob.kind == ObligationKind::ProveCheck) ++proveCount;
+        }
+        CHECK(proveCount == 3);
+    }
+
+    // 2) Runtime parameter loop bound + safe increment + unmodified fact.
+    {
+        Pipeline p(
+            "func countToN(n: i32) i32\n"
+            "    requires n in 0..=100\n"
+            "    ensures result >= 0\n"
+            "{\n"
+            "    var i = 0;\n"
+            "    for i < n {\n"
+            "        prove i >= 0;\n"
+            "        i++;\n"
+            "    }\n"
+            "    prove i >= 0;\n"
+            "    return i;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto* loop =
+            dynamic_cast<const ForCondStmt*>(p.parsed.program.functions[0].body->statements[1].get());
+        const auto* inc = loop ? dynamic_cast<const IncDecStmt*>(loop->body->statements[1].get()) : nullptr;
+        CHECK(inc && p.facts.stmtSafety.at(inc) == SafetyResult::ProvenSafe);
+    }
+
+    // 3) Zero-iteration loops (condition & range) keep body unreachable and preserve pre-loop facts.
+    {
+        Pipeline p(
+            "func zeroIter() i32 {\n"
+            "    var x = 10;\n"
+            "    for x < 5 {\n"
+            "        x = 999;\n"
+            "    }\n"
+            "    for j in 10..5 {\n"
+            "        x = 888;\n"
+            "    }\n"
+            "    prove x == 10;\n"
+            "    return x;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto& stmts = p.parsed.program.functions[0].body->statements;
+        const auto* condLoop = dynamic_cast<const ForCondStmt*>(stmts[1].get());
+        const auto* rangeLoop = dynamic_cast<const ForInStmt*>(stmts[2].get());
+        CHECK(condLoop && p.facts.stmtReachable.at(condLoop->body.get()) == false);
+        CHECK(rangeLoop && p.facts.stmtReachable.at(rangeLoop->body.get()) == false);
+    }
+
+    // 4) Early return inside loop does NOT form a back-edge.
+    {
+        Pipeline p(
+            "func earlyRetLoop(c: bool) i32 {\n"
+            "    var x = 5;\n"
+            "    for c {\n"
+            "        x = 100;\n"
+            "        return x;\n"
+            "    }\n"
+            "    prove x == 5;\n"
+            "    return x;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+    }
+
+    // 5) Infinite loop has no normal exit; nested loops emit obligations once; INT_MAX closed range.
+    {
+        Pipeline p(
+            "func infLoop() i32 {\n"
+            "    var i = 0;\n"
+            "    for {\n"
+            "        if i < 10 {\n"
+            "            i++;\n"
+            "        }\n"
+            "    }\n"
+            "    let dead = 1;\n"
+            "    return dead;\n"
+            "}\n"
+            "func nestedAndIntMax() i32 {\n"
+            "    var s = 0;\n"
+            "    for i in 0..=2147483647 {\n"
+            "        prove i in 0..=2147483647;\n"
+            "        for j in 0..5 {\n"
+            "            prove j in 0..5;\n"
+            "            let cb = code {\n"
+            "                return j + 1;\n"
+            "            };\n"
+            "            prove cb in 1..=5;\n"
+            "        }\n"
+            "        s += 1;\n"
+            "    }\n"
+            "    prove s >= 0;\n"
+            "    return s;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto& infStmts = p.parsed.program.functions[0].body->statements;
+        CHECK(p.facts.stmtReachable.at(infStmts[2].get()) == false);
+
+        // In nestedAndIntMax, `s += 1` is Unknown (widened to [0, INT_MAX]), while `prove s >= 0` succeeds.
+        const auto* outerLoop =
+            dynamic_cast<const ForInStmt*>(p.parsed.program.functions[1].body->statements[1].get());
+        CHECK(outerLoop != nullptr);
+        if (outerLoop) {
+            const auto* sInc = dynamic_cast<const AssignStmt*>(outerLoop->body->statements[2].get());
+            CHECK(sInc && p.facts.stmtSafety.at(sInc) == SafetyResult::Unknown);
+        }
+        int proveCount = 0;
+        for (const auto& ob : p.facts.obligations) {
+            if (ob.kind == ObligationKind::ProveCheck) ++proveCount;
+        }
+        CHECK(proveCount == 4);
+    }
+
+    // 6) Budget exhaustion fallback: sound verified Havoc preserves Trusted provenance.
+    {
+        LoopAnalysisBudget zeroBudget{0, 0, 0};
+        Pipeline p(
+            "func budgetFallback(x: i32) i32 {\n"
+            "    var i = 0;\n"
+            "    for i < 10 {\n"
+            "        trustme x in 0..10;\n"
+            "        i = x;\n"
+            "    }\n"
+            "    return i;\n"
+            "}\n",
+            zeroBudget);
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto* retStmt =
+            dynamic_cast<const ReturnStmt*>(p.parsed.program.functions[0].body->statements[2].get());
+        CHECK(retStmt && retStmt->value &&
+              (p.facts.exprOrigins.at(retStmt->value.get()) & FactOrigin::Trusted) != 0);
+    }
+
+    // 7) All 5 contract obligations in a loop (requires, ensures, prove, assert, trustme).
+    {
+        Pipeline p(
+            "code func doubleSmall(v: i32) i32\n"
+            "    requires v in 0..10\n"
+            "    ensures result in 0..=18\n"
+            "{\n"
+            "    return v * 2;\n"
+            "}\n"
+            "func allContractsInLoop(x: i32) i32\n"
+            "    ensures result >= 0\n"
+            "{\n"
+            "    var acc = 0;\n"
+            "    for i in 0..10 {\n"
+            "        let d = doubleSmall(i);\n"
+            "        prove d in 0..=18;\n"
+            "        assert x >= 0;\n"
+            "        trustme acc >= 0;\n"
+            "    }\n"
+            "    return acc;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        int reqCnt = 0, ensCnt = 0, prvCnt = 0, asrtCnt = 0, trstCnt = 0;
+        for (const auto& ob : p.facts.obligations) {
+            if (ob.kind == ObligationKind::RequiresCheck) ++reqCnt;
+            if (ob.kind == ObligationKind::EnsuresCheck) ++ensCnt;
+            if (ob.kind == ObligationKind::ProveCheck) ++prvCnt;
+            if (ob.kind == ObligationKind::AssertCheck) ++asrtCnt;
+            if (ob.kind == ObligationKind::TrustmeCheck) ++trstCnt;
+        }
+        CHECK(reqCnt == 1 && ensCnt == 2 && prvCnt == 1 && asrtCnt == 1 && trstCnt == 1);
+    }
+
+    // 8) Y011-C tightened boundaries: clamp contractExprValid propagation & no user fn calls in contracts.
+    {
+        Pipeline pBadClamp("func f() i32 { prove clamp(1 / 0, 0..10) >= 0; return 0; }");
+        CHECK(pBadClamp.parsed.ok() && pBadClamp.sema.ok() && pBadClamp.facts.hasErrors());
+
+        Pipeline pCodeFnInContract(
+            "code func id(x: i32) i32 ensures result >= 0 { trustme x >= 0; return x; }\n"
+            "func f(x: i32) i32 { prove id(x) >= 0; return 0; }\n");
+        CHECK(pCodeFnInContract.parsed.ok() && pCodeFnInContract.sema.ok() &&
+              pCodeFnInContract.facts.hasErrors());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -760,6 +969,7 @@ int main() {
     testAssertTrustmeProvenanceAndExactMath();
     testClampBoundsCyclicContractsAndCodeObligations();
     testContractSoundnessFixes();
+    testLoopFixpointWideningNarrowingAndContracts();
 
     if (gFailures != 0) {
         std::cerr << "fact_analysis_tests failed with " << gFailures << " failure(s).\n";

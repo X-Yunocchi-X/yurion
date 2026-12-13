@@ -148,6 +148,135 @@ AbstractState AbstractState::meet(const AbstractState& a, const AbstractState& b
     return out;
 }
 
+namespace {
+
+TrackedValue implicitTopLike(const AbstractValue& sample) {
+    if (sample.isBool()) {
+        return TrackedValue{AbstractValue::fromBool(BoolDomain::Unknown), FactOrigin::Type};
+    }
+    return TrackedValue{AbstractValue::fromInt(IntInterval::i32Full()), FactOrigin::Type};
+}
+
+bool valueSubsumes(const AbstractValue& a, const AbstractValue& b) {
+    if (a.isInt() && b.isInt()) {
+        return a.asInt().contains(b.asInt());
+    }
+    if (a.isBool() && b.isBool()) {
+        return a.asBool() == BoolDomain::Unknown || b.asBool() == BoolDomain::Bottom ||
+               a.asBool() == b.asBool();
+    }
+    return false;
+}
+
+bool trackedSubsumes(const TrackedValue& a, const TrackedValue& b) {
+    return valueSubsumes(a.value, b.value) && ((a.origins & b.origins) == b.origins);
+}
+
+}  // namespace
+
+AbstractState AbstractState::widen(const AbstractState& prev, const AbstractState& next) {
+    if (!prev.reachable_) return next;
+    if (!next.reachable_) return prev;
+
+    AbstractState out = AbstractState::reachable();
+    std::unordered_set<SymbolId> allIds;
+    allIds.reserve(prev.bindings_.size() + next.bindings_.size());
+    for (const auto& [id, _] : prev.bindings_) allIds.insert(id);
+    for (const auto& [id, _] : next.bindings_) allIds.insert(id);
+
+    const IntInterval i32Limit = IntInterval::i32Full();
+    for (const SymbolId id : allIds) {
+        const auto itP = prev.bindings_.find(id);
+        const auto itN = next.bindings_.find(id);
+        const AbstractValue& sample =
+            (itP != prev.bindings_.end()) ? itP->second.value : itN->second.value;
+        const TrackedValue tP =
+            (itP != prev.bindings_.end()) ? itP->second : implicitTopLike(sample);
+        const TrackedValue tN =
+            (itN != next.bindings_.end()) ? itN->second : implicitTopLike(sample);
+
+        const FactOriginMask origins = tP.origins | tN.origins;
+        if (tP.value.isInt() && tN.value.isInt()) {
+            const IntInterval widened =
+                IntInterval::widen(tP.value.asInt(), tN.value.asInt(), i32Limit);
+            out.bindings_.emplace(id, TrackedValue{AbstractValue::fromInt(widened), origins});
+        } else if (tP.value.isBool() && tN.value.isBool()) {
+            const BoolDomain joined = boolJoin(tP.value.asBool(), tN.value.asBool());
+            out.bindings_.emplace(id, TrackedValue{AbstractValue::fromBool(joined), origins});
+        }
+    }
+    return out;
+}
+
+AbstractState AbstractState::narrow(const AbstractState& prev, const AbstractState& next) {
+    if (!prev.reachable_ || !next.reachable_) {
+        return AbstractState::unreachable();
+    }
+
+    AbstractState out = AbstractState::reachable();
+    std::unordered_set<SymbolId> allIds;
+    allIds.reserve(prev.bindings_.size() + next.bindings_.size());
+    for (const auto& [id, _] : prev.bindings_) allIds.insert(id);
+    for (const auto& [id, _] : next.bindings_) allIds.insert(id);
+
+    const IntInterval i32Limit = IntInterval::i32Full();
+    for (const SymbolId id : allIds) {
+        const auto itP = prev.bindings_.find(id);
+        const auto itN = next.bindings_.find(id);
+        const AbstractValue& sample =
+            (itP != prev.bindings_.end()) ? itP->second.value : itN->second.value;
+        const TrackedValue tP =
+            (itP != prev.bindings_.end()) ? itP->second : implicitTopLike(sample);
+        const TrackedValue tN =
+            (itN != next.bindings_.end()) ? itN->second : implicitTopLike(sample);
+
+        const FactOriginMask origins = tP.origins | tN.origins;
+        if (tP.value.isInt() && tN.value.isInt()) {
+            const IntInterval narrowed =
+                IntInterval::narrow(tP.value.asInt(), tN.value.asInt(), i32Limit);
+            if (narrowed.isBottom()) {
+                return AbstractState::unreachable();
+            }
+            out.bindings_.emplace(id, TrackedValue{AbstractValue::fromInt(narrowed), origins});
+        } else if (tP.value.isBool() && tN.value.isBool()) {
+            const BoolDomain met = boolMeet(tP.value.asBool(), tN.value.asBool());
+            if (met == BoolDomain::Bottom) {
+                return AbstractState::unreachable();
+            }
+            out.bindings_.emplace(id, TrackedValue{AbstractValue::fromBool(met), origins});
+        }
+    }
+    return out;
+}
+
+bool AbstractState::subsumes(const AbstractState& a, const AbstractState& b) {
+    if (!b.reachable_) return true;
+    if (!a.reachable_) return false;
+
+    for (const auto& [id, trackedA] : a.bindings_) {
+        const auto itB = b.bindings_.find(id);
+        const TrackedValue trackedB =
+            (itB != b.bindings_.end()) ? itB->second : implicitTopLike(trackedA.value);
+        if (!trackedSubsumes(trackedA, trackedB)) {
+            return false;
+        }
+    }
+    for (const auto& [id, trackedB] : b.bindings_) {
+        if (a.bindings_.find(id) != a.bindings_.end()) {
+            continue;
+        }
+        const TrackedValue trackedA = implicitTopLike(trackedB.value);
+        if (!trackedSubsumes(trackedA, trackedB)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AbstractState::equals(const AbstractState& a, const AbstractState& b) {
+    return subsumes(a, b) && subsumes(b, a);
+}
+
 bool FactAnalysisResult::hasErrors() const {
     for (const auto& diag : diagnostics) {
         if (diag.kind == FactDiagnosticKind::Error) {
@@ -260,8 +389,8 @@ MathInt clampMathInt(const MathInt& val, const MathInt& lo, const MathInt& hi) {
 
 class FactAnalyzer {
 public:
-    FactAnalyzer(const Program& program, const SemaResult& sema)
-        : program_(program), sema_(sema) {}
+    FactAnalyzer(const Program& program, const SemaResult& sema, LoopAnalysisBudget budget)
+        : program_(program), sema_(sema), budget_(budget) {}
 
     FactAnalysisResult run() {
         const std::size_t n = sema_.functions.size();
@@ -440,11 +569,20 @@ private:
         return sccs;
     }
 
+    struct DryRunGuard {
+        bool& flag;
+        bool previous;
+        explicit DryRunGuard(bool& f) : flag(f), previous(f) { flag = false; }
+        ~DryRunGuard() { flag = previous; }
+    };
+
     void addDiagnostic(FactDiagnosticKind kind, std::string message, std::size_t offset) {
+        if (!commitResults_) return;
         result_.diagnostics.push_back(FactDiagnostic{kind, std::move(message), offset});
     }
 
     void addObligation(VerificationObligation ob) {
+        if (!commitResults_) return;
         result_.obligations.push_back(std::move(ob));
     }
 
@@ -459,6 +597,7 @@ private:
     }
 
     void recordExprValue(const Expr& expr, const AbstractValue& val, FactOriginMask origins) {
+        if (!commitResults_) return;
         const auto it = result_.exprValues.find(&expr);
         if (it == result_.exprValues.end()) {
             result_.exprValues.emplace(&expr, val);
@@ -472,6 +611,7 @@ private:
     }
 
     void recordExprSafety(const Expr& expr, SafetyResult safety) {
+        if (!commitResults_) return;
         const auto it = result_.exprSafety.find(&expr);
         if (it == result_.exprSafety.end()) {
             result_.exprSafety.emplace(&expr, safety);
@@ -481,6 +621,7 @@ private:
     }
 
     void recordCheckedResult(const Expr& expr, const CheckedIntResult& checked) {
+        if (!commitResults_) return;
         const auto it = result_.checkedExprResults.find(&expr);
         if (it == result_.checkedExprResults.end()) {
             result_.checkedExprResults.emplace(&expr, checked);
@@ -498,6 +639,7 @@ private:
     }
 
     void recordStmtSafety(const Stmt& stmt, SafetyResult safety) {
+        if (!commitResults_) return;
         const auto it = result_.stmtSafety.find(&stmt);
         if (it == result_.stmtSafety.end()) {
             result_.stmtSafety.emplace(&stmt, safety);
@@ -507,6 +649,7 @@ private:
     }
 
     void markStmtReachable(const Stmt& stmt, bool isReachable) {
+        if (!commitResults_) return;
         const auto it = result_.stmtReachable.find(&stmt);
         if (it == result_.stmtReachable.end()) {
             result_.stmtReachable.emplace(&stmt, isReachable);
@@ -650,6 +793,9 @@ private:
                                const AbstractState& stateAtReturn,
                                std::optional<TrackedValue> returnVal,
                                std::size_t returnOffset) {
+        if (!commitResults_) {
+            return;
+        }
         bool hasEnsures = false;
         for (const auto& c : fn.contracts) {
             if (c.kind == ContractClauseKind::Ensures) {
@@ -1069,7 +1215,7 @@ private:
                             acc = TrackedValue{*joined, acc->origins | valEval.origins};
                         }
                     }
-                } else {
+                } else if (commitResults_) {
                     if (currentFn_) {
                         verifyEnsuresOnReturn(*currentFn_,
                                               valEval.state,
@@ -1087,7 +1233,8 @@ private:
                     }
                 }
             }
-        } else if (codeBlockReturnAccumulators_.empty() && currentFn_ && state.isReachable()) {
+        } else if (commitResults_ && codeBlockReturnAccumulators_.empty() && currentFn_ &&
+                   state.isReachable()) {
             verifyEnsuresOnReturn(*currentFn_, state, std::nullopt, stmt.offset);
         }
         return AbstractState::unreachable();
@@ -1147,36 +1294,159 @@ private:
         return state;
     }
 
-    AbstractState analyzeForCond(const ForCondStmt& stmt, AbstractState state) {
-        ExprEval entryCond =
-            analyzeExpr(*stmt.condition, state, ArithmeticMode::CheckedFixedWidth);
-        if (!entryCond.state.isReachable()) {
-            markSubtreeUnreachable(*stmt.body);
-            return entryCond.state;
-        }
-        if (entryCond.value.isBool() && entryCond.value.asBool() == BoolDomain::False) {
-            markSubtreeUnreachable(*stmt.body);
-            return refineCondition(entryCond.state,
-                                   *stmt.condition,
-                                   false,
-                                   ArithmeticMode::CheckedFixedWidth,
-                                   FactOrigin::Branch | entryCond.origins);
+    // Builds a verified conservative post-fixpoint fallback when loop iteration budget
+    // is exhausted, preserving unmodified outer facts and propagating all FactOriginMask bits
+    // (including Trusted) until `fallback.subsumes(transferFn(fallback))` is explicitly proven.
+    template <typename TransferFn>
+    AbstractState buildVerifiedHavocFallback(const Stmt& body,
+                                             const AbstractState& entryState,
+                                             const AbstractState& lastH,
+                                             TransferFn&& transferFn) {
+        std::unordered_set<SymbolId> modified;
+        collectModifiedSymbols(body, modified);
+
+        AbstractState fallback = AbstractState::join(entryState, lastH);
+        for (const SymbolId id : modified) {
+            const SymbolInfo& sym = sema_.symbols[id];
+            const FactOriginMask curOrigins =
+                fallback.getOrigins(id, sym.baseType) | FactOrigin::Type;
+            fallback.set(id, AbstractState::topForType(sym.baseType), curOrigins);
         }
 
-        AbstractState loopState = havocModifiedInBody(*stmt.body, state);
-        ExprEval loopCond =
-            analyzeExpr(*stmt.condition, loopState, ArithmeticMode::CheckedFixedWidth);
-        const FactOriginMask branchOrigins = FactOrigin::Branch | loopCond.origins;
-        AbstractState bodyState = refineCondition(
-            loopCond.state, *stmt.condition, true, ArithmeticMode::CheckedFixedWidth, branchOrigins);
-        if (bodyState.isReachable()) {
-            (void)analyzeBlock(*stmt.body, std::move(bodyState));
+        // Explicitly verify post-fixpoint and converge any newly discovered provenance bits.
+        for (int verifyStep = 0; verifyStep < 8; ++verifyStep) {
+            const AbstractState nextF = transferFn(fallback);
+            if (fallback.subsumes(nextF)) {
+                return fallback;
+            }
+            fallback = AbstractState::widen(fallback, nextF);
+            for (const SymbolId id : modified) {
+                const SymbolInfo& sym = sema_.symbols[id];
+                const FactOriginMask merged = fallback.getOrigins(id, sym.baseType) |
+                                              nextF.getOrigins(id, sym.baseType) |
+                                              FactOrigin::Type;
+                fallback.set(id, AbstractState::topForType(sym.baseType), merged);
+            }
+        }
+
+        // Final safeguard: merge all origin bits on modified symbols so subsumption holds.
+        const FactOriginMask allOrigins = FactOrigin::Type | FactOrigin::Constant |
+                                          FactOrigin::Derived | FactOrigin::Branch |
+                                          FactOrigin::Requires | FactOrigin::Ensures |
+                                          FactOrigin::Assert | FactOrigin::Trusted;
+        for (const SymbolId id : modified) {
+            const SymbolInfo& sym = sema_.symbols[id];
+            fallback.set(id, AbstractState::topForType(sym.baseType), allOrigins);
+        }
+        return fallback;
+    }
+
+    // Generic loop head fixpoint solver:
+    //   1. Plain Join iterations (`budget_.plainIterations`)
+    //   2. Widening iterations (`budget_.maxWidenIterations`)
+    //   3. Verified Havoc fallback if budget exhausted
+    //   4. Verified Narrowing iterations (`budget_.maxNarrowIterations`)
+    // Runs strictly inside DryRunGuard so intermediate iterations never pollute results.
+    template <typename TransferFn>
+    AbstractState solveLoopHeadFixpoint(const Stmt& body,
+                                        const AbstractState& entryState,
+                                        TransferFn&& transferFn) {
+        DryRunGuard dryRun(commitResults_);
+
+        AbstractState head = entryState;
+        bool converged = false;
+        const std::size_t totalAscending = budget_.plainIterations + budget_.maxWidenIterations;
+
+        for (std::size_t iter = 0; iter < totalAscending; ++iter) {
+            const AbstractState nextHead = transferFn(head);
+            if (head.subsumes(nextHead)) {
+                converged = true;
+                break;
+            }
+            if (iter < budget_.plainIterations) {
+                head = nextHead;
+            } else {
+                head = AbstractState::widen(head, nextHead);
+            }
+        }
+
+        if (!converged) {
+            // Check once more in case the final widening step itself is already a post-fixpoint.
+            if (!head.subsumes(transferFn(head))) {
+                head = buildVerifiedHavocFallback(body, entryState, head, transferFn);
+            }
+        }
+
+        // Descending narrowing phase: only accept candidates explicitly verified as post-fixpoints.
+        for (std::size_t n = 0; n < budget_.maxNarrowIterations; ++n) {
+            const AbstractState stepped = transferFn(head);
+            const AbstractState candidate = AbstractState::narrow(head, stepped);
+            if (!candidate.isReachable() || AbstractState::equals(head, candidate)) {
+                break;
+            }
+            if (candidate.subsumes(transferFn(candidate))) {
+                head = candidate;
+            } else {
+                break;
+            }
+        }
+
+        return head;
+    }
+
+    AbstractState analyzeForCond(const ForCondStmt& stmt, AbstractState entryState) {
+        auto evalCondAndBody = [&](const AbstractState& h) -> AbstractState {
+            // Full condition evaluation (Checked arithmetic + short-circuit semantics).
+            ExprEval condEval = analyzeExpr(
+                *stmt.condition, h, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
+            if (!condEval.state.isReachable()) {
+                return entryState;
+            }
+            if (condEval.value.isBool() && condEval.value.asBool() == BoolDomain::False) {
+                return entryState;
+            }
+            const FactOriginMask branchOrigins = FactOrigin::Branch | condEval.origins;
+            AbstractState bodyEntry = refineCondition(
+                condEval.state, *stmt.condition, true, ArithmeticMode::CheckedFixedWidth, branchOrigins);
+            if (!bodyEntry.isReachable()) {
+                return entryState;
+            }
+            AbstractState bodyExit = analyzeBlock(*stmt.body, std::move(bodyEntry));
+            return AbstractState::join(entryState, bodyExit);
+        };
+
+        // 1) Solve verified post-fixpoint head state in DryRun mode.
+        const AbstractState headState = solveLoopHeadFixpoint(*stmt.body, entryState, evalCondAndBody);
+
+        // 2) Final verification pass under stable head state (commits diagnostics/safety/obligations).
+        ExprEval finalCond =
+            analyzeExpr(*stmt.condition, headState, ArithmeticMode::CheckedFixedWidth);
+        if (!finalCond.state.isReachable()) {
+            markSubtreeUnreachable(*stmt.body);
+            return finalCond.state;
+        }
+
+        const FactOriginMask branchOrigins = FactOrigin::Branch | finalCond.origins;
+        AbstractState bodyEntry = refineCondition(
+            finalCond.state, *stmt.condition, true, ArithmeticMode::CheckedFixedWidth, branchOrigins);
+        AbstractState exitState = refineCondition(
+            finalCond.state, *stmt.condition, false, ArithmeticMode::CheckedFixedWidth, branchOrigins);
+
+        if (finalCond.value.isBool()) {
+            if (finalCond.value.asBool() == BoolDomain::False) {
+                bodyEntry.setUnreachable();
+            } else if (finalCond.value.asBool() == BoolDomain::True) {
+                exitState.setUnreachable();
+            }
+        }
+
+        if (bodyEntry.isReachable()) {
+            (void)analyzeBlock(*stmt.body, std::move(bodyEntry));
         } else {
             markSubtreeUnreachable(*stmt.body);
         }
 
-        return refineCondition(
-            loopCond.state, *stmt.condition, false, ArithmeticMode::CheckedFixedWidth, branchOrigins);
+        return exitState;
     }
 
     AbstractState analyzeForIn(const ForInStmt& stmt, AbstractState state) {
@@ -1186,6 +1456,7 @@ private:
             return havocModifiedInBody(*stmt.body, std::move(state));
         }
 
+        // Evaluate range bounds ONCE on loop entry.
         ExprEval startEval =
             analyzeExpr(*range->start, std::move(state), ArithmeticMode::CheckedFixedWidth);
         if (!startEval.state.isReachable()) {
@@ -1211,34 +1482,56 @@ private:
             return std::move(endEval.state);
         }
 
-        AbstractState loopState = havocModifiedInBody(*stmt.body, endEval.state);
-
-        const auto loopSymIt = sema_.loopVarSymbols.find(&stmt);
-        if (loopSymIt != sema_.loopVarSymbols.end()) {
-            std::optional<MathInt> upperBound = endIv.upper();
-            if (!range->isInclusive && upperBound.has_value()) {
-                upperBound = MathInt::trySub(*upperBound, MathInt(1));
-            }
-            const IntInterval iterRange =
-                IntInterval::meet(IntInterval::range(startIv.lower(), upperBound),
-                                  IntInterval::i32Full());
-            const FactOriginMask iterOrigins =
-                startEval.origins | endEval.origins | FactOrigin::Derived;
-            if (!iterRange.isBottom()) {
-                loopState.set(loopSymIt->second, AbstractValue::fromInt(iterRange), iterOrigins);
-            } else {
-                loopState.set(
-                    loopSymIt->second, AbstractValue::fromInt(IntInterval::i32Full()), FactOrigin::Type);
-            }
+        // Compute exact loop variable interval using MathInt (safe even when inclusive end == INT_MAX).
+        std::optional<MathInt> upperBound = endIv.upper();
+        if (!range->isInclusive && upperBound.has_value()) {
+            upperBound = MathInt::trySub(*upperBound, MathInt(1));
         }
+        const IntInterval rawIterRange =
+            IntInterval::meet(IntInterval::range(startIv.lower(), upperBound), IntInterval::i32Full());
+        const IntInterval iterRange = rawIterRange.isBottom() ? IntInterval::i32Full() : rawIterRange;
+        const FactOriginMask iterOrigins =
+            startEval.origins | endEval.origins | FactOrigin::Derived;
+        const auto loopSymIt = sema_.loopVarSymbols.find(&stmt);
+        const AbstractState entryState = std::move(endEval.state);
 
-        (void)analyzeBlock(*stmt.body, loopState);
-        return havocModifiedInBody(*stmt.body, std::move(endEval.state));
+        auto transferBody = [&](const AbstractState& h) -> AbstractState {
+            AbstractState bodyEntry = h;
+            if (loopSymIt != sema_.loopVarSymbols.end()) {
+                bodyEntry.set(loopSymIt->second, AbstractValue::fromInt(iterRange), iterOrigins);
+            }
+            AbstractState bodyExit = analyzeBlock(*stmt.body, std::move(bodyEntry));
+            if (loopSymIt != sema_.loopVarSymbols.end()) {
+                bodyExit.clear(loopSymIt->second);
+            }
+            return AbstractState::join(entryState, bodyExit);
+        };
+
+        // 1) Solve verified post-fixpoint head state in DryRun mode.
+        AbstractState headState = solveLoopHeadFixpoint(*stmt.body, entryState, transferBody);
+
+        // 2) Final verification pass under stable head state.
+        AbstractState finalBodyEntry = headState;
+        if (loopSymIt != sema_.loopVarSymbols.end()) {
+            finalBodyEntry.set(loopSymIt->second, AbstractValue::fromInt(iterRange), iterOrigins);
+        }
+        (void)analyzeBlock(*stmt.body, std::move(finalBodyEntry));
+
+        if (loopSymIt != sema_.loopVarSymbols.end()) {
+            headState.clear(loopSymIt->second);
+        }
+        return headState;
     }
 
-    AbstractState analyzeForInfinite(const ForInfiniteStmt& stmt, AbstractState state) {
-        AbstractState loopState = havocModifiedInBody(*stmt.body, std::move(state));
-        (void)analyzeBlock(*stmt.body, std::move(loopState));
+    AbstractState analyzeForInfinite(const ForInfiniteStmt& stmt, AbstractState entryState) {
+        auto transferBody = [&](const AbstractState& h) -> AbstractState {
+            AbstractState bodyExit = analyzeBlock(*stmt.body, h);
+            return AbstractState::join(entryState, bodyExit);
+        };
+
+        const AbstractState headState = solveLoopHeadFixpoint(*stmt.body, entryState, transferBody);
+        (void)analyzeBlock(*stmt.body, headState);
+        // Without `break`, control cannot fall through past an infinite loop.
         return AbstractState::unreachable();
     }
 
@@ -1432,7 +1725,8 @@ private:
             if (!lhsEval.state.isReachable()) {
                 return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom),
                                 lhsEval.origins,
-                                std::move(lhsEval.state)};
+                                std::move(lhsEval.state),
+                                lhsEval.contractExprValid};
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::False) {
@@ -1444,7 +1738,8 @@ private:
                                                 *expr.left,
                                                 false,
                                                 mode,
-                                                FactOrigin::Branch | lhsEval.origins)};
+                                                FactOrigin::Branch | lhsEval.origins),
+                                lhsEval.contractExprValid};
             }
 
             AbstractState falseState = refineCondition(
@@ -1656,14 +1951,15 @@ private:
         if (!inputEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromInt(IntInterval::bottom()),
                             inputEval.origins,
-                            std::move(inputEval.state)};
+                            std::move(inputEval.state),
+                            inputEval.contractExprValid};
         }
 
         const auto* range = dynamic_cast<const RangeExpr*>(call.args[1].get());
         if (!range) {
             const AbstractValue top = AbstractValue::fromInt(IntInterval::i32Full());
             if (recordFacts) recordExprValue(call, top, inputEval.origins);
-            return ExprEval{top, inputEval.origins, std::move(inputEval.state)};
+            return ExprEval{top, inputEval.origins, std::move(inputEval.state), false};
         }
 
         ExprEval startEval =
@@ -1671,15 +1967,19 @@ private:
         if (!startEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromInt(IntInterval::bottom()),
                             inputEval.origins | startEval.origins,
-                            std::move(startEval.state)};
+                            std::move(startEval.state),
+                            inputEval.contractExprValid && startEval.contractExprValid};
         }
 
         ExprEval endEval =
             analyzeExpr(*range->end, std::move(startEval.state), mode, recordFacts);
+        const bool allValid =
+            inputEval.contractExprValid && startEval.contractExprValid && endEval.contractExprValid;
         if (!endEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromInt(IntInterval::bottom()),
                             inputEval.origins | startEval.origins | endEval.origins,
-                            std::move(endEval.state)};
+                            std::move(endEval.state),
+                            allValid};
         }
 
         const IntInterval& startIv = startEval.value.asInt();
@@ -1695,7 +1995,7 @@ private:
             }
             const AbstractValue top = AbstractValue::fromInt(IntInterval::i32Full());
             if (recordFacts) recordExprValue(call, top, orig);
-            return ExprEval{top, orig, std::move(endEval.state)};
+            return ExprEval{top, orig, std::move(endEval.state), false};
         }
 
         const MathInt lo = *startIv.lower();
@@ -1712,7 +2012,7 @@ private:
             }
             const AbstractValue top = AbstractValue::fromInt(IntInterval::i32Full());
             if (recordFacts) recordExprValue(call, top, orig);
-            return ExprEval{top, orig, std::move(endEval.state)};
+            return ExprEval{top, orig, std::move(endEval.state), false};
         }
 
         const MathInt hi = *hiOpt;
@@ -1722,7 +2022,7 @@ private:
         const AbstractValue clampedVal =
             AbstractValue::fromInt(IntInterval::range(outLo, outHi));
         if (recordFacts) recordExprValue(call, clampedVal, orig);
-        return ExprEval{clampedVal, orig, std::move(endEval.state)};
+        return ExprEval{clampedVal, orig, std::move(endEval.state), allValid};
     }
 
     ExprEval analyzeCallExpr(const CallExpr& call,
@@ -1769,13 +2069,14 @@ private:
         const FunctionInfo& calleeInfo = sema_.functions[calleeIdx];
         const FunctionDecl* calleeDecl = fnDecls_[calleeIdx];
 
-        if (mode == ArithmeticMode::ExactMath &&
-            (!calleeInfo.isCode || !ensuresVerified_[calleeIdx] || inCyclicScc_[calleeIdx])) {
+        // In v1, forbid direct calls to any user-defined function inside contract predicates
+        // (avoids conflating verified `ensures` with purity and guaranteed termination).
+        if (mode == ArithmeticMode::ExactMath) {
             if (recordFacts) {
                 addDiagnostic(FactDiagnosticKind::Error,
-                              "unverified or non-code function call '" +
+                              "calling user-defined function '" +
                                   std::string(calleeInfo.name) +
-                                  "' is not supported in contract predicate",
+                                  "' is not supported in contract predicates in this stage",
                               call.offset);
             }
             const AbstractValue top = (retType == Type::Void)
@@ -2252,7 +2553,9 @@ private:
 
     const Program& program_;
     const SemaResult& sema_;
+    LoopAnalysisBudget budget_;
     FactAnalysisResult result_;
+    bool commitResults_ = true;
 
     std::vector<const FunctionDecl*> fnDecls_;
     std::vector<bool> ensuresVerified_;
@@ -2271,7 +2574,9 @@ private:
 
 }  // namespace
 
-FactAnalysisResult analyzeFacts(const ParseResult& parseResult, const SemaResult& semaResult) {
+FactAnalysisResult analyzeFacts(const ParseResult& parseResult,
+                                const SemaResult& semaResult,
+                                LoopAnalysisBudget budget) {
     FactAnalysisResult result;
     if (!parseResult.ok()) {
         result.diagnostics.push_back(FactDiagnostic{
@@ -2290,7 +2595,7 @@ FactAnalysisResult analyzeFacts(const ParseResult& parseResult, const SemaResult
         return result;
     }
 
-    FactAnalyzer analyzer(parseResult.program, semaResult);
+    FactAnalyzer analyzer(parseResult.program, semaResult, budget);
     return analyzer.run();
 }
 

@@ -115,6 +115,15 @@ public:
 
     static AbstractState join(const AbstractState& a, const AbstractState& b);
     static AbstractState meet(const AbstractState& a, const AbstractState& b);
+    static AbstractState widen(const AbstractState& prev, const AbstractState& next);
+    static AbstractState narrow(const AbstractState& prev, const AbstractState& next);
+
+    // Partial order: returns true iff `b` is subsumed by `a` (b <= a in both value and origins).
+    static bool subsumes(const AbstractState& a, const AbstractState& b);
+    static bool equals(const AbstractState& a, const AbstractState& b);
+
+    bool subsumes(const AbstractState& other) const { return subsumes(*this, other); }
+    bool operator==(const AbstractState& other) const { return equals(*this, other); }
 
 private:
     explicit AbstractState(bool isReachable) : reachable_(isReachable) {}
@@ -145,8 +154,16 @@ struct FactAnalysisResult {
     bool hasErrors() const;
 };
 
+struct LoopAnalysisBudget {
+    std::size_t plainIterations = 4;
+    std::size_t maxWidenIterations = 16;
+    std::size_t maxNarrowIterations = 2;
+};
+
 // Runs flow-sensitive fact analysis and modular contract verification on a
 // successfully parsed and type-checked program.
-FactAnalysisResult analyzeFacts(const ParseResult& parseResult, const SemaResult& semaResult);
+FactAnalysisResult analyzeFacts(const ParseResult& parseResult,
+                                const SemaResult& semaResult,
+                                LoopAnalysisBudget budget = {});
 
 }  // namespace yurion

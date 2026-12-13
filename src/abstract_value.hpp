@@ -82,6 +82,12 @@ public:
     static IntInterval join(const IntInterval& a, const IntInterval& b);
     static IntInterval meet(const IntInterval& a, const IntInterval& b);
     static IntInterval intersect(const IntInterval& a, const IntInterval& b);
+    static IntInterval widen(const IntInterval& prev,
+                             const IntInterval& next,
+                             const IntInterval& limit = IntInterval::top());
+    static IntInterval narrow(const IntInterval& prev,
+                              const IntInterval& next,
+                              const IntInterval& limit = IntInterval::top());
 
     static IntInterval neg(const IntInterval& a);
     static IntInterval add(const IntInterval& a, const IntInterval& b);
