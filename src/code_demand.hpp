@@ -103,6 +103,7 @@ struct ComputationNode {
     std::vector<ConditionalInput> alternatives;
     std::optional<LoopId> loop;
     std::optional<BinaryOp> comparison;
+    std::optional<ComputationId> selector;
     // Facts apply at this prefix of control.steps, in this region/iteration only.
     std::size_t position = 0;
     std::optional<SafetyResult> localSafety;
@@ -194,7 +195,7 @@ struct CodeDemandOptions {
 enum class CodeDemandStatus { Complete, Incomplete, Error };
 
 enum class CodeVerification { NotChecked, Pending, Failed, Verified };
-enum class CodeLowering { Unsupported };
+enum class CodeLowering { Unsupported, Supported };
 
 struct CodeDemandResult {
     CodeDemandStatus status;

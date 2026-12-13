@@ -7,6 +7,9 @@
 #include <llvm/Support/FileUtilities.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
+#ifdef _WIN32
+#include <llvm/Support/Windows/WindowsSupport.h>
+#endif
 
 #include <iostream>
 #include <stdexcept>
@@ -162,12 +165,107 @@ void testDiagnostics() {
     reject("func invalid() void { prove false; }");
     reject("func invalid(x: i32) void { assert x / 2 == 1; }");
     reject("func invalid(x: i32) void { assert x % 2 == 1; }");
-    reject("code func deferred() i32 { return 1; }", "Code function");
-    reject("func f() i32 { return code { return 1; }; }", "Code block");
-    reject("func f() i32 { code let task = 1; return task; }", "code let");
+    reject("func f() i32 { return code { var x = 0; for { x++; } return x; }; }", "Code loop");
+    reject("func f() i32 { return code { for { assert true; } return 1; }; }", "Code loop");
+    reject("code func f() i32 { prove false; return 0; }");
     std::string product = "x";
     for (int i = 1; i < 17; ++i) product += " * x";
     reject("func f(x: i32) void { trustme " + product + " > 0; }", "512-bit");
+}
+
+void testCode() {
+    ProgramIR p(R"(
+        code func twice(x: i32) i32 { return x + x; }
+        code func first(x: i32, y: i32) i32 { return x; }
+        code func dead() i32 { var a = 1; for { a++; } return a; }
+        func noWork(x: i32) i32 {
+            code let task = { var a = x + 1; a = 10; return first(a, 1 / 0); };
+            return task;
+        }
+        func use(x: i32) i32 { code let task = twice(x * x); return task + task; }
+        func ordinary(x: i32) i32 { return x; }
+        func once(x: i32) i32 { return twice(ordinary(x)); }
+        func check(x: i32) i32 { code let v = { assert x > 0; return x; }; return v + v; }
+        code func middle(x: i32) bool { return 0 < x * x < 10; }
+        func chain(x: i32) bool { return middle(x); }
+        code func guards(x: i32) i32 { trustme x > 0; assert x < 8; return 1; }
+        func ordered(x: i32) i32 { return guards(x); }
+        func paths(x: i32, flag: bool) i32 {
+            code let v = { assert x > 0; return x; };
+            if flag { assert v > 0; } else { assert v < 10; }
+            return v;
+        }
+    )");
+    auto m = p.generate();
+    CHECK(!m->getFunction("twice") && !m->getFunction("first") && !m->getFunction("dead"));
+    CHECK(!calls(*m->getFunction("noWork"), "llvm.trap"));
+    CHECK(calls(*m->getFunction("use"), "llvm.smul.with.overflow.i32") == 1);
+    CHECK(calls(*m->getFunction("once"), "ordinary") == 1);
+    CHECK(calls(*m->getFunction("chain"), "llvm.smul.with.overflow.i32") == 1);
+    auto checked = p.generate(true);
+    auto* branch = llvm::cast<llvm::BranchInst>(checked->getFunction("ordered")->getEntryBlock().getTerminator());
+    CHECK(llvm::cast<llvm::ICmpInst>(branch->getCondition())->getPredicate() == llvm::CmpInst::ICMP_SGT);
+    auto* next = llvm::cast<llvm::BranchInst>(branch->getSuccessor(0)->getTerminator());
+    CHECK(llvm::cast<llvm::ICmpInst>(next->getCondition())->getPredicate() == llvm::CmpInst::ICMP_SLT);
+    for (auto& fn : *m) {
+        CHECK(!fn.hasFnAttribute(llvm::Attribute::MustProgress));
+        for (auto& i : llvm::instructions(fn)) CHECK(!llvm::isa<llvm::AllocaInst>(i));
+    }
+    p.facts.obligations.clear();
+    auto missing = generateIR(p.parsed, p.sema, p.facts, p.context);
+    CHECK(!missing.module && missing.diagnostics.front().message.find("incomplete") != std::string::npos);
+
+    ProgramIR mixed("code func id(x: i32) i32 { return x; } "
+                    "func f(x: i32) i32 { var y = id(x); y++; return y + 1; }");
+    for (auto& [expr, safety] : mixed.facts.exprSafety) safety = SafetyResult::ProvenSafe;
+    for (auto& [stmt, safety] : mixed.facts.stmtSafety) safety = SafetyResult::ProvenFailure;
+    auto guarded = mixed.generate();
+    CHECK(calls(*guarded->getFunction("f"), "llvm.sadd.with.overflow.i32") == 2);
+
+    std::string deep = "code func c0() i32 { return 1; } ";
+    for (int i = 1; i <= 128; ++i)
+        deep += "code func c" + std::to_string(i) + "() i32 { return c" +
+                std::to_string(i - 1) + "(); } ";
+    reject(deep + "func f() i32 { return c128(); }", "128 levels");
+    std::string wide = "code func w0() i32 { return 0; } ";
+    for (int i = 1; i <= 16; ++i) {
+        auto child = "w" + std::to_string(i - 1) + "()";
+        wide += "code func w" + std::to_string(i) + "() i32 { return " + child + " + " + child + "; } ";
+    }
+    reject(wide + "func f() i32 { return w16(); }", "100000 nodes");
+}
+
+// A timeout is distinct from a crash, even on hosts where ExecuteAndWait
+// reports both as -2. Only the child launched for this case is terminated.
+std::optional<int> runLli(llvm::StringRef lli, llvm::StringRef file, unsigned seconds) {
+    std::string message;
+    bool failed = false;
+    auto child = llvm::sys::ExecuteNoWait(lli, {lli, file}, std::nullopt, {}, 0, &message, &failed);
+    if (failed || !child.Pid) throw std::runtime_error("cannot start lli: " + message);
+#ifdef _WIN32
+    auto state = WaitForSingleObject(child.Process, seconds * 1000);
+    if (state == WAIT_TIMEOUT) {
+        bool stopped = TerminateProcess(child.Process, 1) &&
+                       WaitForSingleObject(child.Process, 5000) == WAIT_OBJECT_0;
+        CloseHandle(child.Process);
+        CHECK(stopped);
+        return std::nullopt;
+    }
+    DWORD status;
+    bool done = state == WAIT_OBJECT_0 && GetExitCodeProcess(child.Process, &status);
+    CloseHandle(child.Process);
+    CHECK(done);
+    return static_cast<int>(status);
+#else
+    auto result = llvm::sys::Wait(child, seconds, &message, nullptr, true);
+    if (!result.Pid && message.empty()) {
+        llvm::sys::Wait(child, 1);
+        return std::nullopt;
+    }
+    if (result.ReturnCode < 0 && !llvm::StringRef(message).contains_insensitive("illegal instruction"))
+        throw std::runtime_error("lli failed: " + message);
+    return result.ReturnCode;
+#endif
 }
 
 void execute(llvm::StringRef lli, llvm::StringRef opt) {
@@ -176,6 +274,13 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
     llvm::FileRemover cleanRaw(raw);
     CHECK(!llvm::sys::fs::createTemporaryFile("yurion-optimized", "ll", optimized));
     llvm::FileRemover cleanOptimized(optimized);
+    constexpr int timeout = -100;
+    unsigned returned = 0, panicked = 0, timedOut = 0;
+#ifdef _WIN32
+    constexpr int trap = static_cast<int>(0xc000001du);
+#else
+    constexpr int trap = -2;
+#endif
     auto run = [&](std::string source, int expected, bool trust = false) {
         ProgramIR p(source);
         auto m = p.generate(trust);
@@ -185,13 +290,18 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
             CHECK(!error);
             m->print(out, nullptr);
         }
-        CHECK(llvm::sys::ExecuteAndWait(opt, {opt, "-passes=default<O2>", "-verify-each",
-                                             "-S", raw, "-o", optimized}) == 0);
-        for (llvm::StringRef file : {raw.str(), optimized.str()}) {
-            int status = llvm::sys::ExecuteAndWait(lli, {lli, file}, std::nullopt, {}, 15);
-            if (status != expected)
-                throw std::runtime_error(file.str() + " exited " + std::to_string(status) +
-                                         " for " + source);
+        for (llvm::StringRef pass : {"raw", "-passes=default<O2>", "-passes=default<O3>"}) {
+            if (pass != "raw")
+                CHECK(llvm::sys::ExecuteAndWait(opt, {opt, pass, "-verify-each", "-S", raw,
+                                                     "-o", optimized}, std::nullopt, {}, 30) == 0);
+            auto file = pass == "raw" ? raw.str() : optimized.str();
+            auto status = runLli(lli, file, expected == timeout ? 2 : 15);
+            if (expected == timeout ? status.has_value() : status != expected)
+                throw std::runtime_error(pass.str() + " lli " +
+                    (status ? std::to_string(*status) : "timeout") + " for " + source);
+            if (!status) ++timedOut;
+            else if (*status == trap) ++panicked;
+            else ++returned;
         }
     };
     run(R"(
@@ -251,12 +361,6 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
         "func f(x: i32) i32 { trustme x > 0; assert x > 0; return 42; } "
         "export func main() i32 { return f(1); }";
     run(trusted, 42, true);
-    // A native trap terminates lli with an illegal instruction on Windows.
-#ifdef _WIN32
-    constexpr int trap = static_cast<int>(0xc000001du);
-#else
-    constexpr int trap = -2;
-#endif
     for (const char* expr : {"2147483647 + 1", "-2147483648 - 1", "50000 * 50000",
                              "-(-2147483648)", "1 / 0", "1 % 0", "-2147483648 / -1",
                              "1 << -1", "1 >> 32", "clamp(2147483647 + 1, 0..10)"}) {
@@ -270,6 +374,96 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
         "export func main() i32 { return f(2147483647); }", trap);
     run("func f(x: i32) i32 { assert x * x < 2147483648; return 42; } "
         "export func main() i32 { return f(2147483647); }", trap);
+
+    const std::string first = "code func first(a: i32, b: i32) i32 { return a; } ";
+    const std::string main = "export func main() i32 { ";
+    run(first + main + "code let t = first(10, 2147483647 + 1); return t; }", 10);
+    run(first + main + "return first(10, 2147483647 + 1); }", trap);
+    run(first + main + "return first(10, first(1, 1 / 0)); }", trap);
+    run(first + main + "code let t = 1 / 0; return first(10, t); }", 10);
+    run(main + "return code { var a = 2147483647 + 1; a = 1 / 0; a = 8; "
+               "let saved = a; a++; a *= 3; a--; return saved + a; }; }", 34);
+    run(main + "return code { var a = 2147483647 + 1; let old = a; a = 10; return old; }; }", trap);
+    run(main + "return code { let a = 2147483647 + 1; return a * 0; }; }", trap);
+    run(main + "return code { if 1 / 0 > 0 { let skip = 3; } for {} "
+               "for i in 0..(1 / 0) { let skipped = i; } return 11; }; }", 11);
+    const std::string branch = "code func f(x: i32, b: bool) i32 { var a = x + 1; "
+                               "if b { a = 10; } return a; } ";
+    run(branch + main + "return f(2147483647, true); }", 10);
+    run(branch + main + "return f(2147483647, false); }", trap);
+    const std::string nested = R"(
+        code func mix(x: i32, p: bool, q: bool) i32 {
+            var a = x + 1;
+            if p {
+                assert x > 0;
+                if q { a = 7; } else { a = 9; }
+            } else if q { a = 5; }
+            assert a > 0;
+            return a;
+        }
+    )";
+    run(nested + main + "return mix(2147483647, true, false) + mix(2147483647, false, true); }", 14);
+    run(nested + main + "return mix(0, true, true); }", trap);
+    const std::string shared = R"(
+        code func shared(x: i32, b: bool) i32 {
+            let a = code { assert x > 0; return x + 1; };
+            if b { assert a < 8; }
+            return a + a;
+        }
+    )";
+    run(shared + main + "return shared(2, true) + shared(8, false); }", 24);
+    run(shared + main + "return shared(8, true); }", trap);
+    run(shared + main + "return shared(0, false); }", trap);
+    const std::string choose = R"(
+        code func choose(b: bool, x: i32, y: i32) i32 {
+            if b { assert x > 0; return x; } return y;
+        }
+        code func wrap(b: bool, x: i32) i32 { return choose(b, x + 1, 10); }
+    )";
+    run(choose + main + "return wrap(false, 2147483647) + wrap(true, 3); }", 14);
+    run(choose + main + "return wrap(true, 2147483647); }", trap);
+    run(choose + main + "return wrap(true, 1) + wrap(true, -2); }", trap);
+    run(choose + main + "return choose(false, code { assert false; return 2; }, 4); }", 4);
+    run("code func g(x: i32) i32 requires x > 0 ensures result > 0 { prove x > 0; return x; } " +
+        main + "return 7 -> g(); }", 7);
+    run("code func yes(x: i32) bool { return true; } " +
+        main + "if false && yes(1 / 0) { return 1; } return 13; }", 13);
+    run(main + "return code { if false && 1 / 0 > 0 { return 1; } "
+               "else if 2 < 1 < 1 / 0 { return 2; } "
+               "if true || 1 / 0 > 0 { return 17; } return 0; }; }", 17);
+    run(main + "return code { code let unused = { assert false; return 2; }; return 9; }; }", 9);
+    run(main + "return code { assert false; return 9; }; }", trap);
+    run("code func f(x: i32) i32 { let y = x + 1; assert y <= 2147483647; return 10; } " +
+        main + "return f(2147483647); }", trap);
+    run("code func f(x: i32) i32 { assert x * x * x * x * x > 340282366920938463463374607431768211456; "
+        "return 11; } " + main + "return f(2147483647); }", 11);
+    const std::string trustCode = "code func f(x: i32) i32 { trustme x > 0; assert x > 0; "
+                                  "trustme x < 10; return 5; } ";
+    run(trustCode + main + "return f(5); }", 5, true);
+    run(trustCode + main + "return f(10); }", trap, true);
+    run(main + "return code { let a = 1 / 0; trustme a > 0; return 7; }; }", 7);
+    run(main + "return code { let a = 1 / 0; trustme a > 0; return 7; }; }", trap, true);
+    run(main + "var sum = 0; code let base = 5; for i in 0..4 { "
+               "code let t = { assert i >= 0; return i + base; }; "
+               "if i > 1 { sum += t; } sum += t; } return sum + base; }", 46);
+    run(main + "var sum = 0; for i in 0..3 { code let t = i + 1; "
+               "for j in 0..2 { if j == 1 { sum += t; } } sum += t; } return sum; }", 12);
+    run(main + "var i = 0; code let b = true; for b && i < 3 { i++; } return i + 10; }", 13);
+    run(main + "for i in 0..3 { code let t = { assert i < 2; return i; }; "
+               "assert t >= 0; } return 8; }", trap);
+    run(main + "return code { if -8 >> 2 == -2 && 3 in 1..=3 { return 23; } return 0; }; }", 23);
+    run(main + "return code { return clamp(2147483647 + 1, 0..8); }; }", trap);
+    run(main + "return code { const c = 2; let x = -2147483648 % -1; "
+               "return clamp(99, 0..10) + ((x + c) << 1); }; }", 13);
+    const std::string spin = "func spin() i32 { for {} } ";
+    run(spin + first + main + "return spin() + first(10, 1 / 0); }", timeout);
+    run(spin + first + main + "return first(spin(), first(10, 1 / 0)); }", timeout);
+    run(spin + first + main + "return first(10, 1 / 0) + spin(); }", trap);
+    const std::string pair = "func pair(x: i32, y: i32) i32 { return y; } ";
+    run(spin + pair + first + main + "return pair(spin(), first(10, 1 / 0)); }", timeout);
+    run(spin + pair + first + main + "return pair(first(10, 1 / 0), spin()); }", trap);
+    std::cout << "lli (raw, O2, O3): " << returned << " returned, " << panicked
+              << " trapped, " << timedOut << " expected timeouts\n";
 }
 
 }  // namespace
@@ -282,6 +476,7 @@ int main(int argc, char** argv) {
             testFunctionsAndControl();
             testSafety();
             testDiagnostics();
+            testCode();
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

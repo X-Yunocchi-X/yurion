@@ -936,6 +936,21 @@ void testProofSites() {
 }
 
 void testVerificationBoundary() {
+    const std::string helper = "code func pos(x: i32) bool requires x > 0 { return true; } ";
+    for (auto body : {"if false { return pos(-1); } return true;",
+                      "return false && pos(-1);", "return true || pos(-1);",
+                      "if false { return code { assert true; return pos(-1); }; } return true;"}) {
+        Pipeline dead(helper + "code func f() bool { " + body + " }");
+        CHECK(analyzeCodeDemand(dead.parsed, dead.sema, dead.facts).verification ==
+              CodeVerification::Verified);
+    }
+    Pipeline idle(helper + "code func f() bool { let unused = pos(-1); return true; }");
+    CHECK(idle.facts.hasErrors());
+    Pipeline loop("func host() i32 { return code { for { trustme true; } return 3; }; }");
+    CHECK(analyzeCodeDemand(loop.parsed, loop.sema, loop.facts).lowering == CodeLowering::Supported);
+    auto checkedLoop = analyzeCodeDemand(loop.parsed, loop.sema, loop.facts, {true});
+    CHECK(checkedLoop.verification == CodeVerification::Verified);
+    CHECK(checkedLoop.lowering == CodeLowering::Unsupported && checkedLoop.offset > 0);
     Pipeline bad("code func f() i32 { prove false; return 1; }");
     auto strict = analyzeCodeDemand(bad.parsed, bad.sema, bad.facts);
     CHECK(strict.verification == CodeVerification::Failed && !strict.graph);
@@ -970,7 +985,7 @@ void testBoundaries() {
         auto result = analyzeCodeDemand(p.parsed, p.sema, p.facts);
         CHECK(result.status == CodeDemandStatus::Complete && result.graph);
         CHECK(result.verification == CodeVerification::Verified);
-        CHECK(result.lowering == CodeLowering::Unsupported);
+        CHECK(result.lowering == CodeLowering::Supported);
     }
     for (const char* text : {"func f(", "code func f() i32 { return true; }",
                              "code func f() i32 { prove false; return 1; }"}) {

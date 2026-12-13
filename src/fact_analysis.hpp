@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace yurion {
@@ -153,6 +154,7 @@ struct FactAnalysisResult {
 
     std::unordered_map<const Stmt*, SafetyResult> stmtSafety;
     std::unordered_map<const Stmt*, bool> stmtReachable;
+    std::unordered_set<const CallExpr*> unreachableCalls;
 
     std::unordered_map<const FunctionDecl*, AbstractValue> functionReturnValues;
     std::unordered_map<const FunctionDecl*, bool> ensuresVerified;

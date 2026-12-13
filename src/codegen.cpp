@@ -1,5 +1,7 @@
 #include "codegen.hpp"
+#include "code_demand.hpp"
 
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/NoFolder.h>
@@ -7,6 +9,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <optional>
 #include <unordered_map>
 
 namespace yurion {
@@ -33,6 +36,40 @@ BinaryOp compoundOp(AssignOp op) {
 }
 
 class Generator {
+    // A null value means absent. A null ready bit on a present value means
+    // unconditional availability. Only partial joins need a dynamic bit.
+    struct Available {
+        Value* value = nullptr;
+        Value* ready = nullptr;
+        bool operator==(const Available&) const = default;
+    };
+    struct Memo {
+        BasicBlock* start;
+        llvm::Type* type;
+        std::unordered_map<BasicBlock*, Available> values;
+    };
+    struct Instance {
+        RegionId region;
+        BasicBlock* start;
+        Instance* caller = nullptr;
+        const CodeCall* call = nullptr;
+        std::unordered_map<ComputationId, Memo> cache;
+        std::unordered_map<ComputationId, Value*> eager;
+        BasicBlock* exit = nullptr;
+        std::vector<std::pair<BasicBlock*, Value*>> returns;
+    };
+    struct Header {
+        BasicBlock* entry;
+        bool open = true;
+        std::vector<Memo*> pending;
+    };
+    const CodeDemandGraph& graph;
+    std::optional<RegionId> ordinary;
+    std::unordered_map<SymbolId, Memo> deferred;
+    std::unordered_map<BasicBlock*, Header> headers;
+    std::size_t depth = 0;
+    std::size_t expanded = 0;
+    Instance* predicateOwner = nullptr;
     const SemaResult& sema;
     const FactAnalysisResult& facts;
     CodegenOptions options;
@@ -46,27 +83,21 @@ class Generator {
 
 public:
     Generator(const SemaResult& s, const FactAnalysisResult& f, CodegenOptions opts,
-              llvm::Module& m)
-        : sema(s), facts(f), options(opts), module(m), ir(m.getContext()),
+              llvm::Module& m, const CodeDemandGraph& g)
+        : graph(g), sema(s), facts(f), options(opts), module(m), ir(m.getContext()),
           bindings(s.symbols.size()) {}
 
     void run(const Program& program) {
-        for (const auto& fn : program.functions) {
-            if (fn.isCode) throw CodegenDiagnostic{"unsupported Code function", fn.offset};
-        }
-        for (const auto& [stmt, id] : sema.varDeclSymbols) {
-            if (stmt->isCode) throw CodegenDiagnostic{"unsupported code let", stmt->offset};
-        }
-        if (!sema.codeBlockReturnTypes.empty()) {
-            throw CodegenDiagnostic{"unsupported Code block",
-                                    sema.codeBlockReturnTypes.begin()->first->offset};
-        }
         for (const auto& ob : facts.obligations) {
             if (ob.status == ObligationStatus::Failed)
                 throw CodegenDiagnostic{"failed verification obligation", ob.offset};
             if (ob.kind == ObligationKind::AssertCheck) assertions.emplace(ob.stmt, &ob);
         }
         for (const auto& info : sema.functions) {
+            if (info.isCode) {
+                functions.push_back(nullptr);
+                continue;
+            }
             std::vector<llvm::Type*> params;
             for (Type t : info.paramTypes) params.push_back(type(t));
             auto* signature = llvm::FunctionType::get(type(info.returnType), params, false);
@@ -78,7 +109,13 @@ public:
         std::string errors;
         llvm::raw_string_ostream log(errors);
         for (const auto& fn : program.functions) {
+            if (fn.isCode) continue;
             const auto index = sema.functionIndices.at(&fn);
+            ordinary.reset();
+            if (graph.functions.contains(index)) ordinary = graph.functions.at(index).region;
+            deferred.clear();
+            headers.clear();
+            expanded = 0;
             function = functions.at(index);
             panicBlock = nullptr;
             ir.SetInsertPoint(block("entry"));
@@ -145,6 +182,10 @@ private:
     void declare(const VarDeclStmt& stmt) {
         const auto id = sema.varDeclSymbols.at(&stmt);
         const auto& sym = sema.symbols[id];
+        if (stmt.isCode) {
+            deferred.emplace(id, Memo{ir.GetInsertBlock(), type(sym.baseType)});
+            return;
+        }
         if (stmt.kind == VarDeclKind::Const) {
             bindings[id] = sym.constBoolValue ? ir.getInt1(*sym.constBoolValue)
                                               : ir.getInt32(sym.constIntValue.value());
@@ -189,6 +230,7 @@ private:
         auto* head = block("range");
         auto* body = block("body");
         auto* exit = block("exit");
+        headers.emplace(head, Header{entry});
         jump(head);
         ir.SetInsertPoint(head);
         auto* i = ir.CreatePHI(ir.getInt32Ty(), 2, "index");
@@ -207,6 +249,7 @@ private:
             i->addIncoming(ir.CreateAdd(i, ir.getInt32(1)), ir.GetInsertBlock());
             jump(head);
         }
+        seal(head);
         ir.SetInsertPoint(exit);
     }
 
@@ -217,6 +260,7 @@ private:
     }
 
     SafetyResult safety(const Expr& expr) const {
+        if (ordinary) return SafetyResult::Unknown;
         const auto proof = facts.exprSafety.find(&expr);
         const auto origins = facts.exprOrigins.find(&expr);
         if (proof == facts.exprSafety.end() || origins == facts.exprOrigins.end() ||
@@ -225,6 +269,7 @@ private:
     }
 
     SafetyResult safety(const Stmt& stmt) const {
+        if (ordinary) return SafetyResult::Unknown;
         // Statement records are committed at the write, after evaluating the RHS.
         // Every runtime obligation remains on its original path before that write.
         auto proof = facts.stmtSafety.find(&stmt);
@@ -237,7 +282,7 @@ private:
     void contract(const ContractStmt& stmt) {
         if (stmt.kind == ContractStmtKind::Prove) return;
         if (stmt.kind == ContractStmtKind::Trustme && !options.checkTrust) return;
-        if (stmt.kind == ContractStmtKind::Assert) {
+        if (!ordinary && stmt.kind == ContractStmtKind::Assert) {
             auto it = assertions.find(&stmt);
             if (it != assertions.end() && it->second->predicate == stmt.predicate.get()) {
                 const auto& ob = *it->second;
@@ -290,6 +335,7 @@ private:
             rangeLoop(*range);
         } else if (auto* loop = dynamic_cast<const ForCondStmt*>(&stmt)) {
             auto* head = block("condition");
+            headers.emplace(head, Header{ir.GetInsertBlock()});
             jump(head);
             ir.SetInsertPoint(head);
             auto* test = expression(*loop->condition);
@@ -300,13 +346,16 @@ private:
             ir.SetInsertPoint(body);
             statement(*loop->body);
             jump(head);
+            seal(head);
             ir.SetInsertPoint(exit);
         } else if (auto* forever = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
             auto* body = block("forever");
+            headers.emplace(body, Header{ir.GetInsertBlock()});
             jump(body);
             ir.SetInsertPoint(body);
             statement(*forever->body);
             jump(body);
+            seal(body);
         } else {
             throw CodegenDiagnostic{"unsupported statement", stmt.offset};
         }
@@ -428,6 +477,11 @@ private:
         if (!live()) return nullptr;
         auto* hi = expression(*range.end, exact);
         if (!live()) return nullptr;
+        return intervalValues(range, value, lo, hi, exact, clamp);
+    }
+
+    Value* intervalValues(const RangeExpr& range, Value* value, Value* lo, Value* hi,
+                          bool exact, bool clamp) {
         if (exact) {
             const unsigned extra = clamp && !range.isInclusive ? 1 : 0;
             unsigned bits = std::max({width(value), width(lo), width(hi) + extra});
@@ -454,7 +508,326 @@ private:
         return ir.getInt(number->rawAPInt().sextOrTrunc(bits));
     }
 
+    // SSA availability is queried only when a value is requested again. Missing
+    // paths contribute a dummy value guarded by a false incoming ready bit.
+    void incoming(Available pair, BasicBlock* pred, Available source) {
+        auto* value = llvm::cast<llvm::PHINode>(pair.value);
+        value->addIncoming(source.value ? source.value : llvm::Constant::getNullValue(value->getType()), pred);
+        if (pair.ready)
+            llvm::cast<llvm::PHINode>(pair.ready)->addIncoming(
+                source.ready ? source.ready : ir.getInt1(source.value != nullptr), pred);
+    }
+
+    Available phis(Memo& memo, BasicBlock* at, bool partial) {
+        llvm::IRBuilder<> insert(at, at->begin());
+        auto* value = insert.CreatePHI(memo.type, 2, "code.value");
+        return {value, partial ? insert.CreatePHI(ir.getInt1Ty(), 2, "code.ready") : nullptr};
+    }
+
+    Available lookup(Memo& memo, BasicBlock* at) {
+        // Predecessors are final except for ordinary loop headers. Walk the
+        // acyclic part iteratively, stopping at the dynamic creation boundary.
+        std::vector<BasicBlock*> work{at};
+        auto& known = memo.values;
+        while (!work.empty()) {
+            auto* bb = work.back();
+            if (known.contains(bb)) {
+                work.pop_back();
+                continue;
+            }
+            if (bb == memo.start) {
+                known[bb] = {};
+                continue;
+            }
+            if (auto h = headers.find(bb); h != headers.end()) {
+                auto& header = h->second;
+                if (!known.contains(header.entry)) {
+                    work.push_back(header.entry);
+                    continue;
+                }
+                auto initial = known.at(header.entry);
+                if (!header.open || (initial.value && !initial.ready)) {
+                    known[bb] = initial;
+                } else {
+                    // Only a code let created outside this ordinary loop can
+                    // reach its open header. Complete the backedge at seal().
+                    auto pair = phis(memo, bb, true);
+                    incoming(pair, header.entry, initial);
+                    known[bb] = pair;
+                    header.pending.push_back(&memo);
+                }
+                continue;
+            }
+            bool missing = false;
+            for (auto* pred : llvm::predecessors(bb)) {
+                if (!known.contains(pred)) {
+                    work.push_back(pred);
+                    missing = true;
+                    break;
+                }
+            }
+            if (missing) continue;
+            Available first;
+            bool any = false, different = false, partial = false;
+            for (auto* pred : llvm::predecessors(bb)) {
+                auto v = known.at(pred);
+                if (!any) first = v;
+                any = true;
+                different |= first != v;
+                partial |= !v.value || v.ready;
+            }
+            if (different) {
+                first = phis(memo, bb, partial);
+                for (auto* pred : llvm::predecessors(bb)) incoming(first, pred, known.at(pred));
+            }
+            known[bb] = first;
+        }
+        return known.at(at);
+    }
+
+    void seal(BasicBlock* head) {
+        auto& header = headers.at(head);
+        header.open = false;
+        for (auto* memo : header.pending) {
+            auto pair = memo->values.at(head);
+            for (auto* pred : llvm::predecessors(head))
+                if (pred != header.entry) incoming(pair, pred, lookup(*memo, pred));
+        }
+    }
+
+    template<class Emit>
+    Value* reuse(Memo& memo, Emit emit, bool persistent = false) {
+        auto* from = ir.GetInsertBlock();
+        Available prior;
+        if (!memo.values.empty() || persistent) prior = lookup(memo, from);
+        if (prior.value && !prior.ready) return prior.value;
+        BasicBlock* join = nullptr;
+        if (prior.ready) {
+            auto* fresh = block("code.compute");
+            join = block("code.reuse");
+            ir.CreateCondBr(prior.ready, join, fresh);
+            ir.SetInsertPoint(fresh);
+        }
+        auto* value = emit();
+        if (join) {
+            auto* tail = ir.GetInsertBlock();
+            jump(join);
+            ir.SetInsertPoint(join);
+            auto* phi = ir.CreatePHI(memo.type, 2);
+            phi->addIncoming(prior.value, from);
+            phi->addIncoming(value, tail);
+            value = phi;
+        }
+        memo.values[ir.GetInsertBlock()] = {value};
+        return value;
+    }
+
+    void account(std::size_t offset) {
+        if (++expanded > 100000)
+            throw CodegenDiagnostic{"Code expansion exceeds 100000 nodes", offset};
+    }
+
+    Value* request(Instance& frame, ComputationId id) {
+        const auto& n = graph.nodes.at(id);
+        if (frame.region != n.region) {
+            if (!frame.caller) throw CodegenDiagnostic{"missing Code capture"};
+            return request(*frame.caller, id);
+        }
+        if (frame.region == ordinary) {
+            if (auto it = frame.eager.find(id); it != frame.eager.end()) return it->second;
+            if (n.symbol) {
+                auto it = deferred.find(*n.symbol);
+                if (it == deferred.end()) return read(*n.symbol);
+                return reuse(it->second, [&] {
+                    account(n.stmt->offset);
+                    return expand(frame, n.inputs.front());
+                }, true);
+            }
+        }
+        if (n.kind == ComputationKind::Parameter)
+            return request(*frame.caller, frame.call->actualForParameter.at(id));
+        if (n.kind == ComputationKind::Binding) return request(frame, n.inputs.front());
+        auto& memo = frame.cache.try_emplace(id, Memo{frame.start, type(n.type)}).first->second;
+        return reuse(memo, [&] {
+            account(n.expr ? n.expr->offset : n.stmt ? n.stmt->offset : 0);
+            return compute(frame, id);
+        });
+    }
+
+    Value* compute(Instance& frame, ComputationId id) {
+        const auto& n = graph.nodes[id];
+        auto input = [&](std::size_t i) { return request(frame, n.inputs.at(i)); };
+        constexpr auto dynamic = SafetyResult::Unknown;
+        using K = ComputationKind;
+        switch (n.kind) {
+            case K::Constant:
+                if (n.symbol) {
+                    const auto& s = sema.symbols.at(*n.symbol);
+                    return s.constBoolValue ? ir.getInt1(*s.constBoolValue)
+                                            : ir.getInt32(s.constIntValue.value());
+                }
+                if (auto* num = dynamic_cast<const IntegerExpr*>(n.expr)) return literal(*num, false);
+                return ir.getInt1(static_cast<const BoolExpr*>(n.expr)->value);
+            case K::Unary: {
+                if (auto* step = dynamic_cast<const IncDecStmt*>(n.stmt))
+                    return checked(step->op == IncDecOp::PostInc ? BinaryOp::Add : BinaryOp::Sub,
+                                   input(0), ir.getInt32(1), dynamic);
+                const auto& u = static_cast<const UnaryExpr&>(*n.expr);
+                if (u.op == UnaryOp::Minus)
+                    if (auto* num = dynamic_cast<const IntegerExpr*>(u.operand.get()))
+                        return literal(*num, false, true);
+                auto* x = input(0);
+                if (u.op == UnaryOp::Plus) return x;
+                if (u.op == UnaryOp::Minus) return checked(BinaryOp::Sub, ir.getInt32(0), x, dynamic);
+                return ir.CreateNot(x);
+            }
+            case K::Binary:
+            case K::Comparison: {
+                auto op = n.comparison ? *n.comparison :
+                    n.stmt ? compoundOp(static_cast<const AssignStmt*>(n.stmt)->op)
+                           : static_cast<const BinaryExpr*>(n.expr)->op;
+                auto* left = input(0);
+                auto* right = input(1);
+                return binary(op, left, right, dynamic);
+            }
+            case K::LogicalAnd:
+            case K::LogicalOr:
+                return shortCircuit(input(0), n.kind == K::LogicalOr,
+                    [&] { return request(frame, n.alternatives.front().value); });
+            case K::In:
+            case K::Clamp: {
+                bool clamp = n.kind == K::Clamp;
+                const auto* range = clamp ? static_cast<const CallExpr*>(n.expr)->args[1].get()
+                                          : static_cast<const InExpr*>(n.expr)->domain.get();
+                auto* value = input(0);
+                auto* lo = input(1);
+                auto* hi = input(2);
+                return intervalValues(static_cast<const RangeExpr&>(*range), value, lo, hi, false, clamp);
+            }
+            case K::Merge: {
+                auto* test = request(frame, *n.selector);
+                auto* yes = block("code.true");
+                auto* no = block("code.false");
+                auto* join = block("code.merge");
+                ir.CreateCondBr(test, yes, no);
+                auto* result = llvm::PHINode::Create(type(n.type), 2, "version", join);
+                auto arm = [&](BasicBlock* start, const ConditionalInput& edge) {
+                    ir.SetInsertPoint(start);
+                    auto* value = request(frame, edge.value);
+                    result->addIncoming(value, ir.GetInsertBlock());
+                    jump(join);
+                };
+                arm(yes, n.alternatives.at(0));
+                arm(no, n.alternatives.at(1));
+                ir.SetInsertPoint(join);
+                return result;
+            }
+            case K::CodeBlock:
+            case K::Call: return expand(frame, id);
+            default: throw CodegenDiagnostic{"unsupported demanded Code computation",
+                                              n.stmt ? n.stmt->offset : 0};
+        }
+    }
+
+    void flow(Instance& frame, ControlId id) {
+        const auto& control = graph.controls[id];
+        for (const auto& step : control.steps) {
+            if (!step.requiredOnReach) continue;
+            switch (step.kind) {
+                case StepKind::Check: {
+                    const auto& ob = graph.obligations.at(step.index);
+                    account(ob.predicate->offset);
+                    auto* saved = predicateOwner;
+                    predicateOwner = &frame;
+                    // Exact predicate arithmetic; names request checked versions.
+                    auto* valid = expression(*ob.predicate, true);
+                    predicateOwner = saved;
+                    guard(valid);
+                    break;
+                }
+                case StepKind::Return: {
+                    const auto& path = graph.regions[frame.region].returns.at(step.index);
+                    account(path.statement->offset);
+                    auto* result = request(frame, *path.value);
+                    frame.returns.emplace_back(ir.GetInsertBlock(), result);
+                    jump(frame.exit);
+                    return;
+                }
+                case StepKind::Branch: {
+                    auto* test = request(frame, *graph.controls[step.index].condition);
+                    auto* yes = block("code.then");
+                    auto* no = block("code.else");
+                    auto* join = block("code.next");
+                    ir.CreateCondBr(test, yes, no);
+                    ir.SetInsertPoint(yes);
+                    flow(frame, step.index);
+                    jump(join);
+                    ir.SetInsertPoint(no);
+                    flow(frame, *step.alternative);
+                    jump(join);
+                    if (join->use_empty()) {
+                        join->eraseFromParent();
+                        return;
+                    }
+                    ir.SetInsertPoint(join);
+                    break;
+                }
+                case StepKind::Loop:
+                    throw CodegenDiagnostic{"unsupported demanded Code loop",
+                                            graph.loops[step.index].statement->offset};
+                case StepKind::Eager:
+                    throw CodegenDiagnostic{"unexpected ordinary step inside Code"};
+            }
+        }
+        if (control.next) flow(frame, *control.next);
+    }
+
+    Value* expand(Instance& caller, ComputationId id) {
+        const auto& n = graph.nodes[id];
+        if (++depth > 128)
+            throw CodegenDiagnostic{"Code expansion exceeds 128 levels", n.expr->offset};
+        const auto* call = n.nestedRegion ? nullptr : &graph.calls.at(id);
+        auto target = call ? graph.functions.at(call->calleeIndex).region : *n.nestedRegion;
+        const auto& region = graph.regions[target];
+        Instance frame{target, ir.GetInsertBlock(), &caller, call};
+        Value* result = nullptr;
+        if (region.kind == RegionKind::DeferredInitializer) {
+            result = request(frame, *region.result);
+        } else {
+            frame.exit = block("code.return");
+            flow(frame, region.entry);
+            if (live() || frame.returns.empty())
+                throw CodegenDiagnostic{"missing Code return", n.expr->offset};
+            ir.SetInsertPoint(frame.exit);
+            if (frame.returns.size() == 1) {
+                result = frame.returns.front().second;
+            } else {
+                auto* phi = ir.CreatePHI(type(n.type), static_cast<unsigned>(frame.returns.size()));
+                for (auto [tail, value] : frame.returns) phi->addIncoming(value, tail);
+                result = phi;
+            }
+        }
+        --depth;
+        return result;
+    }
+
     Value* expression(const Expr& expr, bool exact = false) {
+        if (exact && predicateOwner && dynamic_cast<const NameExpr*>(&expr))
+            return request(*predicateOwner, graph.expressions.at(&expr));
+        if (ordinary && sema.materializedExprs.contains(&expr)) {
+            Instance root{*ordinary, ir.GetInsertBlock()};
+            auto id = graph.expressions.at(&expr);
+            if (graph.calls.contains(id)) {
+                for (auto input : graph.calls.at(id).eagerInputs) {
+                    const auto& n = graph.nodes[input];
+                    auto* value = n.symbol ? read(*n.symbol) : expression(*n.expr);
+                    if (!live()) return nullptr;
+                    root.eager[input] = value;
+                }
+            }
+            root.start = ir.GetInsertBlock();
+            return request(root, id);
+        }
         if (auto* n = dynamic_cast<const IntegerExpr*>(&expr)) return literal(*n, exact);
         if (auto* b = dynamic_cast<const BoolExpr*>(&expr)) return ir.getInt1(b->value);
         if (auto* name = dynamic_cast<const NameExpr*>(&expr))
@@ -526,8 +899,15 @@ CodegenResult generateIR(const ParseResult& parsed, const SemaResult& sema,
             if (diag.kind == FactDiagnosticKind::Error)
                 throw CodegenDiagnostic{diag.message, diag.offset};
         }
+        auto demand = analyzeCodeDemand(parsed, sema, facts, {options.checkTrust});
+        if (demand.status != CodeDemandStatus::Complete || !demand.graph)
+            throw CodegenDiagnostic{demand.diagnostic, demand.offset};
+        if (!demand.graph->functions.empty() && demand.verification != CodeVerification::Verified)
+            throw CodegenDiagnostic{"incomplete static verification of Code"};
+        if (demand.lowering != CodeLowering::Supported)
+            throw CodegenDiagnostic{demand.diagnostic, demand.offset};
         auto module = std::make_unique<llvm::Module>("yurion", context);
-        Generator(sema, facts, options, *module).run(parsed.program);
+        Generator(sema, facts, options, *module, *demand.graph).run(parsed.program);
         result.module = std::move(module);
     } catch (const CodegenDiagnostic& diagnostic) {
         result.diagnostics.push_back(diagnostic);

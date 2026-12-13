@@ -478,11 +478,18 @@ public:
     }
 
 private:
-    void collectCallsInExpr(const Expr& expr, std::vector<std::size_t>& out) const {
+    // One traversal also reaches Code blocks nested in skipped expressions.
+    struct Calls {
+        std::vector<std::size_t>* targets;
+        FactAnalysisResult* unreachable;
+    };
+
+    void collectCallsInExpr(const Expr& expr, Calls& out) const {
         if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
             const auto it = sema_.callTargets.find(call);
             if (it != sema_.callTargets.end()) {
-                out.push_back(it->second);
+                if (out.targets) out.targets->push_back(it->second);
+                if (out.unreachable) out.unreachable->unreachableCalls.insert(call);
             }
             for (const auto& arg : call->args) {
                 collectCallsInExpr(*arg, out);
@@ -509,7 +516,8 @@ private:
         }
     }
 
-    void collectCallsInStmt(const Stmt& stmt, std::vector<std::size_t>& out) const {
+    void collectCallsInStmt(const Stmt& stmt, Calls& out) const {
+        if (out.unreachable) out.unreachable->stmtReachable.try_emplace(&stmt, false);
         if (const auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
             for (const auto& s : block->statements) {
                 collectCallsInStmt(*s, out);
@@ -539,7 +547,8 @@ private:
         }
     }
 
-    void collectCallsInFunction(const FunctionDecl& fn, std::vector<std::size_t>& out) const {
+    void collectCallsInFunction(const FunctionDecl& fn, std::vector<std::size_t>& indices) const {
+        Calls out{&indices, nullptr};
         for (const auto& clause : fn.contracts) {
             collectCallsInExpr(*clause.predicate, out);
         }
@@ -682,24 +691,16 @@ private:
         }
     }
 
+    void markSkippedOperand(const Expr& expr) {
+        if (!commitResults_) return;
+        Calls skipped{nullptr, &result_};
+        collectCallsInExpr(expr, skipped);
+    }
+
     void markSubtreeUnreachable(const Stmt& stmt) {
-        markStmtReachable(stmt, false);
-        if (const auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
-            for (const auto& s : block->statements) {
-                markSubtreeUnreachable(*s);
-            }
-        } else if (const auto* ifStmt = dynamic_cast<const IfStmt*>(&stmt)) {
-            markSubtreeUnreachable(*ifStmt->thenBranch);
-            if (ifStmt->elseBranch) {
-                markSubtreeUnreachable(*ifStmt->elseBranch);
-            }
-        } else if (const auto* forCond = dynamic_cast<const ForCondStmt*>(&stmt)) {
-            markSubtreeUnreachable(*forCond->body);
-        } else if (const auto* forIn = dynamic_cast<const ForInStmt*>(&stmt)) {
-            markSubtreeUnreachable(*forIn->body);
-        } else if (const auto* forInf = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
-            markSubtreeUnreachable(*forInf->body);
-        }
+        if (!commitResults_) return;
+        Calls skipped{nullptr, &result_};
+        collectCallsInStmt(stmt, skipped);
     }
 
     void collectModifiedSymbols(const Stmt& stmt, std::unordered_set<SymbolId>& out) const {
@@ -1903,6 +1904,7 @@ private:
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::False) {
+                if (recordFacts) markSkippedOperand(*expr.right);
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::False);
                 if (recordFacts) recordExprValue(expr, res, lhsEval.origins);
                 return ExprEval{res,
@@ -1953,6 +1955,7 @@ private:
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::True) {
+                if (recordFacts) markSkippedOperand(*expr.right);
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::True);
                 if (recordFacts) recordExprValue(expr, res, lhsEval.origins);
                 return ExprEval{res,
@@ -2470,6 +2473,9 @@ private:
                 evaluateRelationalProof(expr.ops[i], prevVal.asInt(), nextEval.value.asInt());
 
             if (stepProof == ProofResult::Disproven) {
+                if (recordFacts)
+                    for (auto j = i + 2; j < expr.operands.size(); ++j)
+                        markSkippedOperand(*expr.operands[j]);
                 falseStates = AbstractState::join(falseStates, nextEval.state);
                 resultBool = boolJoin(resultBool, BoolDomain::False);
                 activeState = AbstractState::unreachable();
