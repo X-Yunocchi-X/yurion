@@ -174,3 +174,15 @@ if(YURION_LLI AND YURION_OPT)
 else()
     message(WARNING "LLVM lli or opt unavailable; skipping CodeGen execution tests")
 endif()
+
+add_library(yurion_code_demand STATIC src/code_demand.cpp)
+target_link_libraries(yurion_code_demand PUBLIC yurion_fact_analysis)
+
+add_executable(code_demand_tests tests/code_demand_tests.cpp)
+target_link_libraries(code_demand_tests PRIVATE yurion_code_demand)
+set_target_properties(yurion_code_demand code_demand_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+add_test(NAME yurion_code_demand_tests COMMAND code_demand_tests)
