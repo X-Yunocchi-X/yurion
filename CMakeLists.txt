@@ -6,29 +6,39 @@ find_package(LLVM 21.1 REQUIRED CONFIG)
 
 message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION}")
 
-add_executable(yurion src/main.cpp)
-
-set_target_properties(yurion PROPERTIES
-    CXX_STANDARD 20
-    CXX_STANDARD_REQUIRED ON
-    CXX_EXTENSIONS OFF
-)
-
-target_include_directories(yurion SYSTEM PRIVATE
-    ${LLVM_INCLUDE_DIRS}
-)
+# Prebuilt LLVM on Windows may embed the packaging machine's Visual Studio
+# DIA SDK path in LLVMDebugInfoPDB. Rebind it to the local VS installation
+# if the embedded path does not exist on this machine.
+if(WIN32 AND TARGET LLVMDebugInfoPDB)
+    get_target_property(_llvm_pdb_libs LLVMDebugInfoPDB INTERFACE_LINK_LIBRARIES)
+    if(_llvm_pdb_libs)
+        set(_llvm_pdb_fixed "")
+        foreach(_lib IN LISTS _llvm_pdb_libs)
+            if(_lib MATCHES "diaguids\\.lib$" AND NOT EXISTS "${_lib}")
+                find_library(_local_diaguids
+                    NAMES diaguids
+                    PATHS
+                        "${CMAKE_GENERATOR_INSTANCE}/DIA SDK/lib/amd64"
+                        "$ENV{VSINSTALLDIR}/DIA SDK/lib/amd64"
+                )
+                if(_local_diaguids)
+                    list(APPEND _llvm_pdb_fixed "${_local_diaguids}")
+                endif()
+            else()
+                list(APPEND _llvm_pdb_fixed "${_lib}")
+            endif()
+        endforeach()
+        set_target_properties(LLVMDebugInfoPDB PROPERTIES
+            INTERFACE_LINK_LIBRARIES "${_llvm_pdb_fixed}"
+        )
+    endif()
+endif()
 
 separate_arguments(LLVM_DEFINITIONS_LIST
     NATIVE_COMMAND "${LLVM_DEFINITIONS}"
 )
 
-target_compile_options(yurion PRIVATE
-    ${LLVM_DEFINITIONS_LIST}
-)
-
 llvm_map_components_to_libnames(LLVM_LIBS core support)
-
-target_link_libraries(yurion PRIVATE ${LLVM_LIBS})
 
 add_library(yurion_lexer STATIC src/lexer.cpp)
 
@@ -185,3 +195,55 @@ set_target_properties(code_demand_tests PROPERTIES
     CXX_EXTENSIONS OFF
 )
 add_test(NAME yurion_code_demand_tests COMMAND code_demand_tests)
+
+add_library(yurion_toolchain STATIC src/toolchain.cpp)
+set_target_properties(yurion_toolchain PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_include_directories(yurion_toolchain PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+if(WIN32)
+    target_link_libraries(yurion_toolchain PUBLIC advapi32)
+endif()
+
+llvm_map_components_to_libnames(LLVM_BACKEND_LIBS
+    core
+    support
+    passes
+    target
+    targetparser
+    mc
+    X86
+)
+
+add_library(yurion_compiler STATIC src/compiler.cpp)
+set_target_properties(yurion_compiler PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_link_libraries(yurion_compiler PUBLIC
+    yurion_codegen
+    yurion_toolchain
+    ${LLVM_BACKEND_LIBS}
+)
+
+add_executable(yurion src/main.cpp)
+set_target_properties(yurion PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_link_libraries(yurion PRIVATE yurion_compiler)
+
+add_executable(cli_tests tests/cli_tests.cpp)
+set_target_properties(cli_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_link_libraries(cli_tests PRIVATE yurion_toolchain)
+add_test(NAME yurion_cli_tests COMMAND cli_tests $<TARGET_FILE:yurion>)
