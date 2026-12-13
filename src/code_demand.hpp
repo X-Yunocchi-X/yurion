@@ -13,8 +13,78 @@ using ComputationId = std::size_t;
 using RegionId = std::size_t;
 using ObligationId = std::size_t;
 
+using ControlId = std::size_t;
+using LoopId = std::size_t;
+
+enum class ControlKind { Entry, TrueArm, FalseArm, Join, LoopTest, LoopBody, Unreachable };
+enum class StepKind { Eager, Check, Branch, Loop, Return };
+
+// Ordered within a control block. Index refers to a node, obligation, true arm,
+// loop or return path respectively. Only Branch has an alternative arm.
+struct ControlStep {
+    StepKind kind;
+    std::size_t index;
+    std::optional<ControlId> alternative;
+    // Required on reaching this position, independently of subsequent data uses.
+    bool requiredOnReach = false;
+};
+
+struct ControlRecord {
+    ControlKind kind;
+    RegionId region;
+    std::optional<ControlId> parent;
+    std::optional<ComputationId> condition;
+    std::optional<LoopId> loop;
+    std::vector<ControlStep> steps;
+    // Structural order does not itself demand the preceding branch or loop.
+    std::optional<ControlId> next;
+    std::vector<ControlId> predecessors;
+};
+
+enum class IterationRelation { Same, InitialEntry, PreviousIteration, ZeroIterations, FinalIteration };
+
+struct ConditionalInput {
+    ComputationId value;
+    ControlId control;
+    IterationRelation relation = IterationRelation::Same;
+};
+
+struct ReturnPath {
+    ControlId control;
+    std::optional<ComputationId> value;
+    const ReturnStmt* statement;
+};
+
+// Inclusive tests equality with the terminal value before stepping. Never form end + 1.
+enum class LoopKind { Condition, HalfOpen, Inclusive, Infinite };
+
+struct LoopCarriedValue {
+    SymbolId symbol;
+    ComputationId entry;
+    ComputationId header;
+    std::optional<ComputationId> backedge;
+    ComputationId output;
+};
+
+struct LoopRecord {
+    LoopKind kind;
+    const Stmt* statement;
+    ControlId entry;
+    ControlId test;
+    ControlId body;
+    std::optional<ControlId> backedge;
+    std::optional<ControlId> normalExit;
+    std::optional<ControlId> bypass; // Only if this instance has no output demand.
+    std::optional<ComputationId> condition;
+    std::optional<ComputationId> start;
+    std::optional<ComputationId> end;
+    std::optional<ComputationId> index;
+    std::vector<LoopCarriedValue> carried;
+};
+
 enum class ComputationKind {
-    Parameter, Constant, OrdinaryInput, Unary, Binary, Binding, Call, CodeBlock, In, Clamp
+    Parameter, Constant, OrdinaryInput, Unary, Binary, Binding, Call, CodeBlock, In, Clamp,
+    Merge, LogicalAnd, LogicalOr, Comparison, LoopHeader, LoopExit, LoopIndex
 };
 
 struct ComputationNode {
@@ -26,15 +96,20 @@ struct ComputationNode {
     const Stmt* stmt = nullptr;
     std::optional<SymbolId> symbol;
     std::optional<RegionId> nestedRegion;
-    // Direct runtime obligations of the region entered by a call or block.
-    // Not a proof that this calculation is safe.
+    // Potential checks only. The entered region's steps govern order and guards.
     std::vector<ObligationId> requiredObligations;
+    ControlId control = 0;
+    std::vector<ConditionalInput> alternatives;
+    std::optional<LoopId> loop;
+    std::optional<BinaryOp> comparison;
 };
 
 struct CodeCall {
     std::size_t calleeIndex;
     // Positional mapping only. Arguments are not unconditional data edges.
     std::vector<ComputationId> arguments;
+    // Interpret the shared body in this call's context, including its guarded uses.
+    std::unordered_map<ComputationId, ComputationId> actualForParameter;
 };
 
 struct CodeObligation {
@@ -46,6 +121,7 @@ struct CodeObligation {
     std::optional<ComputationId> predicateNode;
     // Imported for inspection only. Missing evidence must never authorize elision.
     std::optional<ObligationStatus> reportedStatus;
+    ControlId control = 0;
 };
 
 enum class RegionKind { Ordinary, CodeFunction, CodeBlock, DeferredInitializer };
@@ -54,9 +130,10 @@ struct ComputationRegion {
     RegionKind kind;
     const FunctionDecl* function;
     std::optional<RegionId> parent;
-    std::optional<ComputationId> result;
-    std::vector<ComputationId> eagerRoots;
+    std::optional<ComputationId> result; // Straight-line convenience, not a root list.
     std::vector<ObligationId> obligations;
+    ControlId entry = 0;
+    std::vector<ReturnPath> returns;
 };
 
 struct CodeFunctionDemand {
@@ -71,10 +148,15 @@ struct DemandSet {
     std::vector<bool> nodes;
     std::vector<bool> regions;
     std::vector<bool> runtimeObligations;
+    std::vector<bool> controls;
+    std::vector<bool> loops;
 };
 
 struct CodeDemandGraph {
     std::vector<ComputationNode> nodes;
+    std::vector<ControlRecord> controls;
+    std::vector<LoopRecord> loops;
+    bool checkTrust = false;
     std::vector<ComputationRegion> regions;
     std::vector<CodeObligation> obligations;
     std::unordered_map<ComputationId, CodeCall> calls;
@@ -93,12 +175,21 @@ struct CodeDemandOptions {
 
 enum class CodeDemandStatus { Complete, Incomplete, Error };
 
+enum class CodeVerification { NotChecked, Pending, Failed };
+enum class CodeLowering { Unsupported };
+
 struct CodeDemandResult {
     CodeDemandStatus status;
     std::optional<CodeDemandGraph> graph;
     std::string diagnostic;
     std::size_t offset = 0;
+    CodeVerification verification = CodeVerification::NotChecked;
+    CodeLowering lowering = CodeLowering::Unsupported;
 };
+
+// Structural inspection only. No Fact Analysis or proof approval is implied.
+CodeDemandResult buildCodeDemandStructure(const ParseResult& parsed, const SemaResult& sema,
+                                          CodeDemandOptions options = {});
 
 // Borrows AST pointers from parsed. Complete describes demand only, not proof validity.
 CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& sema,

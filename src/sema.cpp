@@ -1222,6 +1222,28 @@ private:
         }
     }
 
+    // Only same-region returns and assertions require control independently
+    // of a loop's data outputs. Do not descend into nested Code expressions.
+    bool requiresCodeControl(const Stmt& stmt) const {
+        if (dynamic_cast<const ReturnStmt*>(&stmt)) return true;
+        if (auto* c = dynamic_cast<const ContractStmt*>(&stmt))
+            return c->kind == ContractStmtKind::Assert;
+        if (auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
+            for (const auto& child : block->statements)
+                if (requiresCodeControl(*child)) return true;
+        }
+        if (auto* branch = dynamic_cast<const IfStmt*>(&stmt))
+            return requiresCodeControl(*branch->thenBranch) ||
+                   (branch->elseBranch && requiresCodeControl(*branch->elseBranch));
+        if (auto* loop = dynamic_cast<const ForCondStmt*>(&stmt))
+            return requiresCodeControl(*loop->body);
+        if (auto* loop = dynamic_cast<const ForInStmt*>(&stmt))
+            return requiresCodeControl(*loop->body);
+        if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt))
+            return requiresCodeControl(*loop->body);
+        return false;
+    }
+
     bool guaranteedReturns(const Stmt& stmt) const {
         if (dynamic_cast<const ReturnStmt*>(&stmt) != nullptr) {
             return true;
@@ -1239,8 +1261,8 @@ private:
                    guaranteedReturns(*ifStmt->thenBranch) &&
                    guaranteedReturns(*ifStmt->elseBranch);
         }
-        if (dynamic_cast<const ForInfiniteStmt*>(&stmt) != nullptr) {
-            return true;
+        if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
+            return !inCodeContext() || requiresCodeControl(*loop->body);
         }
         return false;
     }

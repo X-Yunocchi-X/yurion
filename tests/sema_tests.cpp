@@ -212,6 +212,12 @@ void testFunctionChecksAndReturnPaths() {
     CHECK(!analyzeSource("func f(n: i32) i32 { for i in 0..n { return i; } }").ok());
     // Infinite loop without break cannot fall through to end of function.
     CHECK(analyzeSource("func f() i32 { for { let x = 1; } }").ok());
+    CHECK(!analyzeSource("code func f() i32 { for {} }").ok());
+    CHECK(!analyzeSource("code func f() i32 { for { code let t = { return 1; }; } }").ok());
+    CHECK(!analyzeSource("code func f(b: bool) i32 { if b { return 1; } else { for {} } }").ok());
+    CHECK(analyzeSource("code func f() i32 { for {} return 10; }").ok());
+    CHECK(analyzeSource("code func f(b: bool) i32 { for { if b { return 1; } } }").ok());
+    CHECK(analyzeSource("code func f(b: bool) i32 { for { assert b; } }").ok());
     // Syntax error must stop semantic analysis.
     {
         const SemaResult res = analyzeSource("func f() i32 { let x = ; }");

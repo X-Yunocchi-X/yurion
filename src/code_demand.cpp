@@ -11,11 +11,42 @@ struct Incomplete {
     std::size_t offset;
 };
 
+bool needsCheck(ObligationKind kind, bool checkTrust) {
+    return kind == ObligationKind::AssertCheck ||
+           (kind == ObligationKind::TrustmeCheck && checkTrust);
+}
+
 class Builder {
     const Program& program;
     const SemaResult& sema;
     CodeDemandGraph& graph;
     std::unordered_multimap<const Expr*, const VerificationObligation*> evidence;
+
+    using Environment = std::unordered_map<SymbolId, ComputationId>;
+    Environment env;
+    ControlId here = 0;
+
+    ControlId control(ControlKind kind, RegionId region, std::optional<ControlId> parent = {},
+                      std::optional<ComputationId> condition = {}, std::optional<LoopId> loop = {}) {
+        graph.controls.push_back({kind, region, parent, condition, loop});
+        return graph.controls.size() - 1;
+    }
+
+    void step(StepKind kind, std::size_t index, std::optional<ControlId> other = {}) {
+        graph.controls[here].steps.push_back({kind, index, other});
+    }
+
+    void enter(RegionId region) {
+        here = control(ControlKind::Entry, region);
+        graph.regions[region].entry = here;
+    }
+
+    std::pair<ControlId, ControlId> arms(RegionId region, ComputationId condition) {
+        auto yes = control(ControlKind::TrueArm, region, here, condition);
+        auto no = control(ControlKind::FalseArm, region, here, condition);
+        step(StepKind::Branch, yes, no);
+        return {yes, no};
+    }
 
 public:
     Builder(const Program& p, const SemaResult& s, const FactAnalysisResult& facts,
@@ -45,6 +76,8 @@ public:
             const auto region = graph.regions.size();
             graph.regions.push_back({fn.isCode ? RegionKind::CodeFunction : RegionKind::Ordinary,
                                      &fn, std::nullopt});
+            env.clear();
+            enter(region);
             CodeFunctionDemand summary{region};
             for (SymbolId id : sema.functions[index].paramSymbols) {
                 auto kind = fn.isCode ? ComputationKind::Parameter : ComputationKind::OrdinaryInput;
@@ -68,16 +101,18 @@ private:
                        const Stmt* stmt = nullptr) {
         auto id = graph.nodes.size();
         graph.nodes.push_back({kind, type, region, std::move(inputs), expr, stmt});
+        graph.nodes[id].control = here;
         return id;
     }
 
     void bind(SymbolId symbol, ComputationId id) {
         graph.nodes[id].symbol = symbol;
         graph.versions[symbol].push_back(id);
+        env[symbol] = id;
     }
 
     ComputationId current(SymbolId symbol) const {
-        return graph.versions.at(symbol).back();
+        return env.at(symbol);
     }
 
     void write(SymbolId symbol, ComputationId value, RegionId region, const Stmt& stmt,
@@ -86,7 +121,7 @@ private:
                        {value}, nullptr, &stmt);
         bind(symbol, id);
         if (!deferred && graph.regions[region].kind == RegionKind::Ordinary)
-            graph.regions[region].eagerRoots.push_back(id);
+            step(StepKind::Eager, id);
     }
 
     void obligation(CodeObligation ob) {
@@ -99,6 +134,9 @@ private:
                 break;
             }
         }
+        ob.control = here;
+        if (ob.kind == ObligationKind::AssertCheck || ob.kind == ObligationKind::TrustmeCheck)
+            step(StepKind::Check, graph.obligations.size());
         graph.regions[ob.region].obligations.push_back(graph.obligations.size());
         graph.obligations.push_back(ob);
     }
@@ -107,16 +145,188 @@ private:
         auto child = graph.regions.size();
         graph.regions.push_back({body ? RegionKind::CodeBlock : RegionKind::DeferredInitializer,
                                  graph.regions[parent].function, parent});
+        auto saved = here;
+        auto outer = env;
+        enter(child);
         if (body) {
             statement(*body, child);
         } else {
             auto result = expression(expr, child);
             graph.regions[child].result = result;
         }
+        here = saved;
+        env = std::move(outer);
         auto id = node(parent, ComputationKind::CodeBlock, sema.exprTypes.at(&expr).base,
                        {}, &expr);
         graph.nodes[id].nestedRegion = child;
         return id;
+    }
+
+    bool conditional(const IfStmt& stmt, RegionId region, bool ordinary) {
+        auto test = expression(*stmt.condition, region);
+        if (ordinary) step(StepKind::Eager, test);
+        auto entry = here;
+        auto initial = env;
+        auto [yes, no] = arms(region, test);
+
+        here = yes;
+        bool yesReturns = statement(*stmt.thenBranch, region);
+        auto yesEnd = here;
+        auto yesEnv = std::move(env);
+
+        env = initial;
+        here = no;
+        bool noReturns = stmt.elseBranch && statement(*stmt.elseBranch, region);
+        auto noEnd = here;
+        auto noEnv = std::move(env);
+        env = std::move(initial);
+        if (yesReturns && noReturns) return true;
+
+        here = control(ControlKind::Join, region, entry);
+        graph.controls[entry].next = here;
+        auto& incoming = graph.controls[here].predecessors;
+        if (!yesReturns) incoming.push_back(yesEnd);
+        if (!noReturns) incoming.push_back(noEnd);
+        for (auto& [symbol, value] : env) {
+            auto a = yesEnv.at(symbol);
+            auto b = noEnv.at(symbol);
+            if (yesReturns || noReturns || a == b) {
+                value = yesReturns ? b : a;
+                continue;
+            }
+            auto merged = node(region, ComputationKind::Merge, sema.symbols[symbol].baseType,
+                               {}, nullptr, &stmt);
+            graph.nodes[merged].alternatives = {{a, yesEnd}, {b, noEnd}};
+            bind(symbol, merged);
+        }
+        return false;
+    }
+
+    void modified(const Stmt& stmt, std::vector<SymbolId>& symbols) const {
+        if (auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
+            for (const auto& child : block->statements) modified(*child, symbols);
+        } else if (auto* assign = dynamic_cast<const AssignStmt*>(&stmt)) {
+            symbols.push_back(sema.assignTargets.at(assign));
+        } else if (auto* inc = dynamic_cast<const IncDecStmt*>(&stmt)) {
+            symbols.push_back(sema.incDecTargets.at(inc));
+        } else if (auto* branch = dynamic_cast<const IfStmt*>(&stmt)) {
+            modified(*branch->thenBranch, symbols);
+            if (branch->elseBranch) modified(*branch->elseBranch, symbols);
+        } else if (auto* loop = dynamic_cast<const ForCondStmt*>(&stmt)) {
+            modified(*loop->body, symbols);
+        } else if (auto* loop = dynamic_cast<const ForInStmt*>(&stmt)) {
+            modified(*loop->body, symbols);
+        } else if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
+            modified(*loop->body, symbols);
+        }
+    }
+
+    bool iteration(const Stmt& stmt, const BlockStmt& body, RegionId region, bool ordinary,
+                   const Expr* condition, const ForInStmt* range) {
+        auto id = graph.loops.size();
+        auto entry = here;
+        auto test = control(ControlKind::LoopTest, region, entry, {}, id);
+        auto inside = control(ControlKind::LoopBody, region, entry, {}, id);
+        LoopRecord loop{condition ? LoopKind::Condition : LoopKind::Infinite,
+                        &stmt, entry, test, inside};
+        graph.loops.push_back(loop);
+        if (range) {
+            const auto& bounds = static_cast<const RangeExpr&>(*range->iterable);
+            loop.kind = bounds.isInclusive ? LoopKind::Inclusive : LoopKind::HalfOpen;
+            loop.start = expression(*bounds.start, region);
+            loop.end = expression(*bounds.end, region);
+        }
+        step(StepKind::Loop, id);
+        auto initial = env;
+        std::vector<SymbolId> writes;
+        modified(body, writes);
+        std::sort(writes.begin(), writes.end());
+        writes.erase(std::unique(writes.begin(), writes.end()), writes.end());
+
+        here = test;
+        for (auto symbol : writes) {
+            if (!initial.contains(symbol)) continue;
+            auto header = node(region, ComputationKind::LoopHeader, sema.symbols[symbol].baseType);
+            bind(symbol, header);
+            graph.nodes[header].loop = id;
+            graph.nodes[header].alternatives.push_back(
+                {initial.at(symbol), entry, IterationRelation::InitialEntry});
+        }
+        if (condition) loop.condition = expression(*condition, region);
+        auto headers = env;
+        here = inside;
+        if (range) {
+            loop.index = node(region, ComputationKind::LoopIndex, Type::I32, {}, nullptr, range);
+            graph.nodes[*loop.index].loop = id;
+            bind(sema.loopVarSymbols.at(range), *loop.index);
+        }
+        auto returnsBefore = graph.regions[region].returns.size();
+        auto checksBefore = graph.regions[region].obligations.size();
+        bool terminated = statement(body, region);
+        const auto& r = graph.regions[region];
+        bool required = ordinary || r.returns.size() != returnsBefore;
+        for (auto i = checksBefore; i < r.obligations.size(); ++i)
+            required |= needsCheck(graph.obligations[r.obligations[i]].kind, graph.checkTrust);
+        if (!terminated) loop.backedge = here;
+        auto after = std::move(env);
+        env = std::move(initial);
+        here = control(ControlKind::Join, region, entry);
+        bool infinite = loop.kind == LoopKind::Infinite;
+        if (!required) loop.bypass = here;
+        if (!infinite) {
+            loop.normalExit = here;
+            graph.controls[here].predecessors.push_back(test);
+        }
+        if (loop.bypass || loop.normalExit) graph.controls[entry].next = here;
+
+        for (auto symbol : writes) {
+            if (!env.contains(symbol)) continue;
+            auto header = headers.at(symbol);
+            auto input = current(symbol);
+            std::optional<ComputationId> back;
+            if (loop.backedge) {
+                back = after.at(symbol);
+                graph.nodes[header].alternatives.push_back(
+                    {*back, *loop.backedge, IterationRelation::PreviousIteration});
+            }
+            if (!back || *back == header) continue;
+            // An infinite loop can be demanded for its output but cannot supply a value.
+            auto output = node(region, ComputationKind::LoopExit, sema.symbols[symbol].baseType);
+            graph.nodes[output].loop = id;
+            if (!infinite) {
+                graph.nodes[output].alternatives = {
+                    {input, entry, IterationRelation::ZeroIterations},
+                    {*back, *loop.backedge, IterationRelation::FinalIteration}};
+            }
+            bind(symbol, output);
+            loop.carried.push_back({symbol, input, header, back, output});
+        }
+        graph.loops[id] = std::move(loop);
+        return infinite && required;
+    }
+
+    template <typename Right>
+    ComputationId logical(RegionId region, const Expr& expr, ComputationId left,
+                          bool isOr, Right right) {
+        auto saved = here;
+        auto [yes, no] = arms(region, left);
+        here = isOr ? no : yes;
+        auto rhs = right();
+        here = saved;
+        auto kind = isOr ? ComputationKind::LogicalOr : ComputationKind::LogicalAnd;
+        auto result = node(region, kind, Type::Bool, {left}, &expr);
+        graph.nodes[result].alternatives.push_back({rhs, isOr ? no : yes});
+        return result;
+    }
+
+    ComputationId comparison(const ChainedComparisonExpr& chain, RegionId region,
+                             std::size_t i, ComputationId left) {
+        auto right = expression(*chain.operands[i + 1], region);
+        auto pair = node(region, ComputationKind::Comparison, Type::Bool, {left, right}, &chain);
+        graph.nodes[pair].comparison = chain.ops[i];
+        if (i + 1 == chain.ops.size()) return pair;
+        return logical(region, chain, pair, false,
+                       [&] { return comparison(chain, region, i + 1, right); });
     }
 
     bool statement(const Stmt& stmt, RegionId region) {
@@ -124,11 +334,23 @@ private:
         if (auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
             bool returned = false;
             for (const auto& s : block->statements) {
-                if (returned)
-                    throw Incomplete{"early return requires control dependencies", s->offset};
-                returned = statement(*s, region);
+                if (returned) {
+                    // Preserve static contracts without linking dead steps to the live tree.
+                    here = control(ControlKind::Unreachable, region);
+                    statement(*s, region);
+                } else {
+                    returned = statement(*s, region);
+                }
             }
             return returned;
+        } else if (auto* branch = dynamic_cast<const IfStmt*>(&stmt)) {
+            return conditional(*branch, region, ordinary);
+        } else if (auto* loop = dynamic_cast<const ForCondStmt*>(&stmt)) {
+            return iteration(stmt, *loop->body, region, ordinary, loop->condition.get(), nullptr);
+        } else if (auto* loop = dynamic_cast<const ForInStmt*>(&stmt)) {
+            return iteration(stmt, *loop->body, region, ordinary, nullptr, loop);
+        } else if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
+            return iteration(stmt, *loop->body, region, ordinary, nullptr, nullptr);
         } else if (auto* decl = dynamic_cast<const VarDeclStmt*>(&stmt)) {
             auto id = sema.varDeclSymbols.at(decl);
             const Expr& init = *decl->initializer;
@@ -149,20 +371,23 @@ private:
                 rhs = node(region, ComputationKind::Binary, Type::I32,
                            {current(id), rhs}, nullptr, assign);
             write(id, rhs, region, stmt);
-        } else if (auto* step = dynamic_cast<const IncDecStmt*>(&stmt)) {
-            auto id = sema.incDecTargets.at(step);
+        } else if (auto* inc = dynamic_cast<const IncDecStmt*>(&stmt)) {
+            auto id = sema.incDecTargets.at(inc);
             auto value = node(region, ComputationKind::Unary, Type::I32,
-                              {current(id)}, nullptr, step);
+                              {current(id)}, nullptr, inc);
             write(id, value, region, stmt);
         } else if (auto* ret = dynamic_cast<const ReturnStmt*>(&stmt)) {
-            if (ret->value) {
-                auto value = expression(*ret->value, region);
-                graph.regions[region].result = value;
-            }
+            std::optional<ComputationId> value;
+            if (ret->value) value = expression(*ret->value, region);
+            auto& r = graph.regions[region];
+            step(StepKind::Return, r.returns.size());
+            r.returns.push_back({here, value, ret});
+            if (here == r.entry && r.returns.size() == 1) r.result = value;
+            else r.result.reset();
             return true;
         } else if (auto* call = dynamic_cast<const CallStmt*>(&stmt)) {
             auto value = expression(*call->call, region);
-            if (ordinary) graph.regions[region].eagerRoots.push_back(value);
+            if (ordinary) step(StepKind::Eager, value);
         } else if (auto* contract = dynamic_cast<const ContractStmt*>(&stmt)) {
             auto kind = contract->kind == ContractStmtKind::Prove ? ObligationKind::ProveCheck
                       : contract->kind == ContractStmtKind::Assert ? ObligationKind::AssertCheck
@@ -170,7 +395,7 @@ private:
             auto predicate = expression(*contract->predicate, region);
             obligation({kind, region, contract->predicate.get(), contract, nullptr, predicate});
         } else {
-            throw Incomplete{"branch or loop requires control dependencies", stmt.offset};
+            throw Incomplete{"unsupported statement in demand analysis", stmt.offset};
         }
         return false;
     }
@@ -186,8 +411,10 @@ private:
             return current(sema.nameBindings.at(name));
         if (auto* block = dynamic_cast<const CodeBlockExpr*>(&expr))
             return nested(region, expr, block->body.get());
-        if (dynamic_cast<const ChainedComparisonExpr*>(&expr))
-            throw Incomplete{"chained comparison requires conditional demand", expr.offset};
+        if (auto* chain = dynamic_cast<const ChainedComparisonExpr*>(&expr)) {
+            auto left = expression(*chain->operands.front(), region);
+            return comparison(*chain, region, 0, left);
+        }
         auto type = sema.exprTypes.at(&expr).base;
         if (dynamic_cast<const IntegerExpr*>(&expr) || dynamic_cast<const BoolExpr*>(&expr))
             return node(region, ComputationKind::Constant, type, {}, &expr);
@@ -195,8 +422,11 @@ private:
             return node(region, ComputationKind::Unary, type,
                         {expression(*unary->operand, region)}, &expr);
         if (auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
-            if (binary->op == BinaryOp::LogicalAnd || binary->op == BinaryOp::LogicalOr)
-                throw Incomplete{"short circuit requires conditional demand", expr.offset};
+            if (binary->op == BinaryOp::LogicalAnd || binary->op == BinaryOp::LogicalOr) {
+                auto left = expression(*binary->left, region);
+                return logical(region, expr, left, binary->op == BinaryOp::LogicalOr,
+                               [&] { return expression(*binary->right, region); });
+            }
             return node(region, ComputationKind::Binary, type,
                         {expression(*binary->left, region), expression(*binary->right, region)},
                         &expr);
@@ -222,7 +452,7 @@ private:
                 // Ordinary value expressions run even if the Code callee ignores this slot.
                 if (code && sema.exprContexts.at(arg.get()) == EvalContext::Normal &&
                     sema.exprTypes.at(arg.get()).kind == ValueKind::Value)
-                    graph.regions[region].eagerRoots.push_back(input);
+                    step(StepKind::Eager, input);
             }
             for (const auto& clause : program.functions[target].contracts) {
                 if (clause.kind == ContractClauseKind::Requires)
@@ -241,31 +471,100 @@ private:
 
 class Propagation {
     CodeDemandGraph& graph;
-    CodeDemandOptions options;
-
-    bool needsCheck(ObligationKind kind) const {
-        return kind == ObligationKind::AssertCheck ||
-               (kind == ObligationKind::TrustmeCheck && options.checkTrust);
-    }
 
     DemandSet emptySet() const {
         return {std::vector<bool>(graph.nodes.size()), std::vector<bool>(graph.regions.size()),
-                std::vector<bool>(graph.obligations.size())};
+                std::vector<bool>(graph.obligations.size()), std::vector<bool>(graph.controls.size()),
+                std::vector<bool>(graph.loops.size())};
     }
 
-    void activate(RegionId id, DemandSet& set, std::vector<ComputationId>& work) {
+    void classifySteps() {
+        // Children and continuations are allocated after their parent. A data-only
+        // choice stays dormant until a consumer requests one of its outputs.
+        std::vector<bool> effects(graph.controls.size());
+        for (auto i = graph.controls.size(); i-- > 0;) {
+            auto& block = graph.controls[i];
+            for (auto& step : block.steps) {
+                switch (step.kind) {
+                    case StepKind::Branch:
+                        step.requiredOnReach = effects[step.index] || effects[*step.alternative];
+                        break;
+                    case StepKind::Loop:
+                        step.requiredOnReach = !graph.loops[step.index].bypass;
+                        break;
+                    case StepKind::Check:
+                        step.requiredOnReach = needsCheck(graph.obligations[step.index].kind,
+                                                          graph.checkTrust);
+                        break;
+                    default: step.requiredOnReach = true;
+                }
+                if (step.requiredOnReach) effects[i] = true;
+            }
+            if (block.next && effects[*block.next]) effects[i] = true;
+        }
+    }
+
+    using Work = std::vector<ComputationId>;
+
+    void requireLoop(LoopId id, DemandSet& set, Work& work) {
+        if (set.loops[id]) return;
+        set.loops[id] = true;
+        const auto& loop = graph.loops[id];
+        if (loop.start) work.push_back(*loop.start);
+        if (loop.end) work.push_back(*loop.end);
+        if (loop.condition) work.push_back(*loop.condition);
+        requireControl(loop.entry, set, work);
+    }
+
+    void requireControl(ControlId id, DemandSet& set, Work& work) {
+        if (set.controls[id]) return;
+        set.controls[id] = true;
+        const auto& control = graph.controls[id];
+        if (control.condition) work.push_back(*control.condition);
+        if (control.loop) requireLoop(*control.loop, set, work);
+        if (control.parent) requireControl(*control.parent, set, work);
+    }
+
+    void roots(ControlId id, DemandSet& set, Work& work) {
+        const auto& block = graph.controls[id];
+        for (const auto& step : block.steps) {
+            if (!step.requiredOnReach) continue;
+            requireControl(id, set, work);
+            switch (step.kind) {
+                case StepKind::Eager: work.push_back(step.index); break;
+                case StepKind::Return: {
+                    const auto& path = graph.regions[block.region].returns[step.index];
+                    if (path.value) work.push_back(*path.value);
+                    break;
+                }
+                case StepKind::Check:
+                    set.runtimeObligations[step.index] = true;
+                    work.push_back(*graph.obligations[step.index].predicateNode);
+                    break;
+                case StepKind::Branch:
+                    requireControl(step.index, set, work);
+                    requireControl(*step.alternative, set, work);
+                    roots(step.index, set, work);
+                    roots(*step.alternative, set, work);
+                    break;
+                case StepKind::Loop: {
+                    requireLoop(step.index, set, work);
+                    const auto& loop = graph.loops[step.index];
+                    roots(loop.test, set, work);
+                    roots(loop.body, set, work);
+                    break;
+                }
+            }
+        }
+        if (block.next) roots(*block.next, set, work);
+    }
+
+    void activate(RegionId id, DemandSet& set, Work& work) {
         if (set.regions[id]) return;
         set.regions[id] = true;
         const auto& region = graph.regions[id];
-        if (region.result) work.push_back(*region.result);
-        work.insert(work.end(), region.eagerRoots.begin(), region.eagerRoots.end());
-        for (auto ob : region.obligations) {
-            const auto& check = graph.obligations[ob];
-            if (needsCheck(check.kind)) {
-                set.runtimeObligations[ob] = true;
-                work.push_back(*check.predicateNode);
-            }
-        }
+        if (region.kind == RegionKind::DeferredInitializer) work.push_back(*region.result);
+        roots(region.entry, set, work);
     }
 
     void summarize(CodeFunctionDemand& fn) {
@@ -284,6 +583,12 @@ class Propagation {
             if (set.nodes[id]) continue;
             set.nodes[id] = true;
             const auto& node = graph.nodes[id];
+            requireControl(node.control, set, work);
+            if (node.loop) requireLoop(*node.loop, set, work);
+            for (const auto& edge : node.alternatives) {
+                requireControl(edge.control, set, work);
+                work.push_back(edge.value);
+            }
             work.insert(work.end(), node.inputs.begin(), node.inputs.end());
             if (node.nestedRegion) activate(*node.nestedRegion, set, work);
             if (node.kind != ComputationKind::Call) continue;
@@ -300,9 +605,18 @@ class Propagation {
     }
 
 public:
-    Propagation(CodeDemandGraph& g, CodeDemandOptions opts) : graph(g), options(opts) {}
+    explicit Propagation(CodeDemandGraph& g) : graph(g) {}
 
     void run() {
+        classifySteps();
+        for (auto& [id, call] : graph.calls) {
+            const auto& fn = graph.functions.at(call.calleeIndex);
+            for (std::size_t i = 0; i < fn.parameters.size(); ++i)
+                call.actualForParameter.emplace(fn.parameters[i], call.arguments.at(i));
+        }
+        graph.ifRequested = emptySet();
+        graph.demanded = emptySet();
+        for (auto& [index, fn] : graph.functions) summarize(fn);
         for (ComputationId id = 0; id < graph.nodes.size(); ++id) {
             auto& node = graph.nodes[id];
             auto region = node.nestedRegion;
@@ -310,13 +624,10 @@ public:
                 region = graph.functions.at(graph.calls.at(id).calleeIndex).region;
             if (!region) continue;
             for (auto ob : graph.regions[*region].obligations) {
-                if (needsCheck(graph.obligations[ob].kind))
+                if (graph.ifRequested.runtimeObligations[ob])
                     node.requiredObligations.push_back(ob);
             }
         }
-        graph.ifRequested = emptySet();
-        graph.demanded = emptySet();
-        for (auto& [index, fn] : graph.functions) summarize(fn);
         for (const auto& [index, fn] : graph.functions) {
             if (graph.regions[fn.region].kind == RegionKind::Ordinary)
                 trace(fn.region, graph.demanded, false);
@@ -326,7 +637,7 @@ public:
 
 }  // namespace
 
-CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& sema,
+static CodeDemandResult analyze(const ParseResult& parsed, const SemaResult& sema,
                                    const FactAnalysisResult& facts, CodeDemandOptions options) {
     if (!parsed.ok())
         return {CodeDemandStatus::Error, {}, parsed.error->message, parsed.error->offset};
@@ -334,20 +645,34 @@ CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& 
         return {CodeDemandStatus::Error, {}, sema.errors.front().message, sema.errors.front().offset};
     for (const auto& diag : facts.diagnostics) {
         if (diag.kind == FactDiagnosticKind::Error)
-            return {CodeDemandStatus::Error, {}, diag.message, diag.offset};
+            return {CodeDemandStatus::Error, {}, diag.message, diag.offset, CodeVerification::Failed};
     }
     for (const auto& ob : facts.obligations) {
         if (ob.status == ObligationStatus::Failed)
-            return {CodeDemandStatus::Error, {}, "failed verification obligation", ob.offset};
+            return {CodeDemandStatus::Error, {}, "failed verification obligation", ob.offset, CodeVerification::Failed};
     }
     try {
         CodeDemandGraph graph;
+        graph.checkTrust = options.checkTrust;
         Builder(parsed.program, sema, facts, graph).build();
-        Propagation(graph, options).run();
+        Propagation(graph).run();
         return {CodeDemandStatus::Complete, std::move(graph), {}};
     } catch (const Incomplete& issue) {
         return {CodeDemandStatus::Incomplete, {}, issue.reason, issue.offset};
     }
+}
+
+CodeDemandResult buildCodeDemandStructure(const ParseResult& parsed, const SemaResult& sema,
+                                          CodeDemandOptions options) {
+    return analyze(parsed, sema, {}, options);
+}
+
+CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& sema,
+                                   const FactAnalysisResult& facts, CodeDemandOptions options) {
+    auto result = analyze(parsed, sema, facts, options);
+    // B1/B2 facts do not certify Code reachability or instance-specific proof coverage.
+    if (result.graph) result.verification = CodeVerification::Pending;
+    return result;
 }
 
 }  // namespace yurion
