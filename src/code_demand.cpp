@@ -435,6 +435,14 @@ private:
                             {expression(*call->args[0], region), expression(*range.start, region),
                              expression(*range.end, region)}, &expr);
             }
+            if (sema.builtinIos.contains(call)) {
+                std::vector<ComputationId> args;
+                args.reserve(call->args.size());
+                for (const auto& arg : call->args) {
+                    args.push_back(expression(*arg, region));
+                }
+                return node(region, ComputationKind::OrdinaryInput, type, std::move(args), &expr);
+            }
             auto target = sema.callTargets.at(call);
             bool code = sema.functions[target].isCode;
             std::vector<ComputationId> args;

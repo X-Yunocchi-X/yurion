@@ -165,7 +165,7 @@ add_test(NAME yurion_sema_tests COMMAND sema_tests)
 add_test(NAME yurion_abstract_value_tests COMMAND abstract_value_tests)
 add_test(NAME yurion_fact_analysis_tests COMMAND fact_analysis_tests)
 
-add_library(yurion_codegen STATIC src/codegen.cpp)
+add_library(yurion_codegen STATIC src/codegen.cpp src/diagnostics.cpp)
 target_link_libraries(yurion_codegen PUBLIC yurion_fact_analysis ${LLVM_LIBS})
 
 add_executable(codegen_tests tests/codegen_tests.cpp)
@@ -238,6 +238,9 @@ set_target_properties(yurion PROPERTIES
     CXX_EXTENSIONS OFF
 )
 target_link_libraries(yurion PRIVATE yurion_compiler)
+if(WIN32)
+    target_link_libraries(yurion PRIVATE shell32)
+endif()
 
 add_executable(cli_tests tests/cli_tests.cpp)
 set_target_properties(cli_tests PROPERTIES

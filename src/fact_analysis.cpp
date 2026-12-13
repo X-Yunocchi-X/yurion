@@ -2212,6 +2212,45 @@ private:
             return analyzeBuiltinClamp(call, std::move(state), mode, recordFacts);
         }
 
+        if (const auto ioIt = sema_.builtinIos.find(&call); ioIt != sema_.builtinIos.end()) {
+            if (mode == ArithmeticMode::ExactMath) {
+                if (recordFacts) {
+                    addDiagnostic(FactDiagnosticKind::Error,
+                                  "calling built-in IO function '" + std::string(call.callee) +
+                                      "' is not supported in contract predicates",
+                                  call.offset);
+                }
+                const Type retType = exprBaseType(call);
+                const AbstractValue top = (retType == Type::Void)
+                                              ? AbstractValue::fromInt(IntInterval::top())
+                                              : AbstractState::topForType(retType);
+                return ExprEval{top, FactOrigin::Type, std::move(state), false};
+            }
+
+            FactOriginMask allArgOrigins = FactOrigin::None;
+            for (const auto& arg : call.args) {
+                ExprEval argEval = analyzeExpr(*arg, std::move(state), mode, recordFacts);
+                state = std::move(argEval.state);
+                allArgOrigins |= argEval.origins;
+                if (!state.isReachable()) {
+                    return ExprEval{AbstractState::bottomForType(exprBaseType(call)),
+                                    allArgOrigins,
+                                    std::move(state),
+                                    true};
+                }
+            }
+
+            if (ioIt->second == BuiltinIoKind::ReadI32) {
+                const AbstractValue val = AbstractValue::fromInt(IntInterval::top());
+                if (recordFacts) recordExprValue(call, val, FactOrigin::Type);
+                return ExprEval{val, FactOrigin::Type, std::move(state), true};
+            }
+            return ExprEval{AbstractValue::fromInt(IntInterval::top()),
+                            allArgOrigins,
+                            std::move(state),
+                            true};
+        }
+
         // Evaluate arguments ONCE, left-to-right.
         std::vector<TrackedValue> argValues;
         argValues.reserve(call.args.size());

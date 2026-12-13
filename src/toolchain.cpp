@@ -21,7 +21,7 @@ namespace fs = std::filesystem;
 
 #ifdef _WIN32
 
-std::wstring utf8ToWide(const std::string& text) {
+std::wstring utf8ToWide(std::string_view text) {
     if (text.empty()) return {};
     int needed = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
                                      nullptr, 0);
@@ -32,7 +32,7 @@ std::wstring utf8ToWide(const std::string& text) {
     return wide;
 }
 
-std::string wideToUtf8(const std::wstring& wide) {
+std::string wideToUtf8(std::wstring_view wide) {
     if (wide.empty()) return {};
     int needed = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
                                      nullptr, 0, nullptr, nullptr);
@@ -51,7 +51,7 @@ std::string formatWin32Error(DWORD code) {
         reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
     std::string message;
     if (length > 0 && buffer != nullptr) {
-        message = wideToUtf8(std::wstring(buffer, length));
+        message = wideToUtf8(std::wstring_view(buffer, length));
         while (!message.empty() && (message.back() == '\r' || message.back() == '\n')) {
             message.pop_back();
         }
@@ -242,9 +242,9 @@ std::optional<MsvcInstallation> findMsvcViaVswhere() {
         L"-property", L"installationPath",
     };
     ProcessResult res = runProcess(vswhere, args, true, 10000);
-    if (!res.launched || res.timedOut || res.exitCode != 0) return std::nullopt;
+    if (!res.completed || res.timedOut || res.exitCode != 0) return std::nullopt;
 
-    std::istringstream iss(res.output);
+    std::istringstream iss(res.stdOutput);
     std::string line;
     while (std::getline(iss, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
@@ -331,12 +331,55 @@ std::optional<WindowsSdkLibs> discoverWindowsSdk() {
     return std::nullopt;
 }
 
-std::wstring normalizeWindowsPathForComparison(const fs::path& p) {
+// Non-blocking drain of currently buffered bytes on a Windows anonymous pipe.
+// Never blocks if a grandchild process kept the write end open.
+bool drainPipeNonBlocking(HANDLE pipe, std::string& dest, std::size_t maxChunkBytes = 16384) {
+    if (pipe == nullptr) return false;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) {
+        return false;
+    }
+    char buffer[4096];
+    std::size_t drained = 0;
+    while (avail > 0 && drained < maxChunkBytes) {
+        DWORD toRead = static_cast<DWORD>(
+            std::min<std::size_t>({avail, sizeof(buffer), maxChunkBytes - drained}));
+        DWORD readBytes = 0;
+        if (!ReadFile(pipe, buffer, toRead, &readBytes, nullptr) || readBytes == 0) {
+            break;
+        }
+        dest.append(buffer, readBytes);
+        drained += readBytes;
+        avail = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+            break;
+        }
+    }
+    return drained > 0;
+}
+
+void terminateChildTree(HANDLE job, HANDLE process) {
+    if (job != nullptr) {
+        TerminateJobObject(job, 1);
+    } else if (process != nullptr) {
+        TerminateProcess(process, 1);
+    }
+    if (process != nullptr) {
+        WaitForSingleObject(process, INFINITE);
+    }
+}
+
+std::optional<std::wstring> normalizeWindowsPathForComparison(const fs::path& p,
+                                                              std::string& errorOut) {
     std::error_code ec;
     fs::path norm = fs::weakly_canonical(p, ec);
     if (ec) {
+        ec.clear();
         norm = fs::absolute(p, ec);
-        if (ec) norm = p;
+        if (ec) {
+            errorOut = "failed to resolve path '" + wideToUtf8(p.wstring()) + "': " + ec.message();
+            return std::nullopt;
+        }
         norm = norm.lexically_normal();
     }
     std::wstring s = norm.wstring();
@@ -348,6 +391,22 @@ std::wstring normalizeWindowsPathForComparison(const fs::path& p) {
 #endif  // _WIN32
 
 }  // namespace
+
+std::string pathToUtf8(const fs::path& path) {
+#ifdef _WIN32
+    return wideToUtf8(path.wstring());
+#else
+    return path.string();
+#endif
+}
+
+fs::path utf8ToPath(std::string_view utf8) {
+#ifdef _WIN32
+    return fs::path(utf8ToWide(utf8));
+#else
+    return fs::path(std::string(utf8));
+#endif
+}
 
 TempDir::~TempDir() {
     cleanup();
@@ -396,7 +455,7 @@ std::optional<TempDir> TempDir::create(const std::string& prefix, std::string& e
         const auto randVal = rng();
         std::ostringstream name;
         name << prefix << "-" << pid << "-" << seq << "-" << std::hex << randVal;
-        fs::path candidate = base / name.str();
+        fs::path candidate = base / utf8ToPath(name.str());
         ec.clear();
         if (fs::create_directory(candidate, ec)) {
             return TempDir(std::move(candidate));
@@ -481,24 +540,59 @@ ToolchainDiscoveryResult discoverWindowsToolchain() {
 ProcessResult runProcess(const fs::path& executable,
                          const std::vector<std::wstring>& args,
                          bool captureOutput,
-                         std::uint32_t timeoutMs) {
+                         std::uint32_t timeoutMs,
+                         std::optional<std::string_view> stdinData) {
     ProcessResult result;
 #ifndef _WIN32
     result.error = "process execution is only implemented for Windows in this release";
     return result;
 #else
-    HANDLE readPipe = nullptr;
-    HANDLE writePipe = nullptr;
+    HANDLE stdoutRead = nullptr;
+    HANDLE stdoutWrite = nullptr;
+    HANDLE stderrRead = nullptr;
+    HANDLE stderrWrite = nullptr;
+    HANDLE stdinRead = nullptr;
+    HANDLE stdinWrite = nullptr;
+
+    auto closeHandleSafe = [](HANDLE& h) {
+        if (h != nullptr) {
+            CloseHandle(h);
+            h = nullptr;
+        }
+    };
+
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
 
+    const bool redirectHandles = captureOutput || stdinData.has_value();
+
     if (captureOutput) {
-        if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
-            result.error = "CreatePipe failed: " + formatWin32Error(GetLastError());
+        if (!CreatePipe(&stdoutRead, &stdoutWrite, &sa, 0)) {
+            result.error = "CreatePipe(stdout) failed: " + formatWin32Error(GetLastError());
             return result;
         }
-        SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(stdoutRead, HANDLE_FLAG_INHERIT, 0);
+
+        if (!CreatePipe(&stderrRead, &stderrWrite, &sa, 0)) {
+            result.error = "CreatePipe(stderr) failed: " + formatWin32Error(GetLastError());
+            closeHandleSafe(stdoutRead);
+            closeHandleSafe(stdoutWrite);
+            return result;
+        }
+        SetHandleInformation(stderrRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    if (stdinData.has_value()) {
+        if (!CreatePipe(&stdinRead, &stdinWrite, &sa, 0)) {
+            result.error = "CreatePipe(stdin) failed: " + formatWin32Error(GetLastError());
+            closeHandleSafe(stdoutRead);
+            closeHandleSafe(stdoutWrite);
+            closeHandleSafe(stderrRead);
+            closeHandleSafe(stderrWrite);
+            return result;
+        }
+        SetHandleInformation(stdinWrite, HANDLE_FLAG_INHERIT, 0);
     }
 
     // Use a Job Object so any child tree is reliably killed on timeout or close.
@@ -506,16 +600,18 @@ ProcessResult runProcess(const fs::path& executable,
     if (job != nullptr) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info))) {
+            closeHandleSafe(job);
+        }
     }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    if (captureOutput) {
+    if (redirectHandles) {
         si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = writePipe;
-        si.hStdError = writePipe;
+        si.hStdInput = stdinData.has_value() ? stdinRead : GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = captureOutput ? stdoutWrite : GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = captureOutput ? stderrWrite : GetStdHandle(STD_ERROR_HANDLE);
     }
 
     PROCESS_INFORMATION pi{};
@@ -529,95 +625,128 @@ ProcessResult runProcess(const fs::path& executable,
         mutableCmd.data(),
         nullptr,
         nullptr,
-        captureOutput ? TRUE : FALSE,
+        redirectHandles ? TRUE : FALSE,
         creationFlags,
         nullptr,
         nullptr,
         &si,
         &pi);
 
-    if (writePipe != nullptr) {
-        CloseHandle(writePipe);
-        writePipe = nullptr;
-    }
+    // Close child-side pipe ends in parent immediately.
+    closeHandleSafe(stdoutWrite);
+    closeHandleSafe(stderrWrite);
+    closeHandleSafe(stdinRead);
 
     if (!ok) {
-        result.error = "failed to launch process '" + wideToUtf8(executable.wstring()) +
+        result.error = "failed to launch process '" + pathToUtf8(executable) +
                        "': " + formatWin32Error(GetLastError());
-        if (readPipe != nullptr) CloseHandle(readPipe);
-        if (job != nullptr) CloseHandle(job);
+        closeHandleSafe(stdoutRead);
+        closeHandleSafe(stderrRead);
+        closeHandleSafe(stdinWrite);
+        closeHandleSafe(job);
         return result;
     }
 
     if (job != nullptr) {
         if (!AssignProcessToJobObject(job, pi.hProcess)) {
-            CloseHandle(job);
-            job = nullptr;
+            // Fall back cleanly to direct process handle management without leaking the job.
+            closeHandleSafe(job);
         }
-        ResumeThread(pi.hThread);
+        if (ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+            result.error = "ResumeThread failed: " + formatWin32Error(GetLastError());
+            terminateChildTree(job, pi.hProcess);
+            closeHandleSafe(pi.hThread);
+            closeHandleSafe(pi.hProcess);
+            closeHandleSafe(stdoutRead);
+            closeHandleSafe(stderrRead);
+            closeHandleSafe(stdinWrite);
+            closeHandleSafe(job);
+            return result;
+        }
     }
 
     result.launched = true;
 
-    if (captureOutput && readPipe != nullptr) {
-        // Drain pipe while respecting optional timeout.
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-        char buffer[4096];
-        for (;;) {
-            DWORD avail = 0;
-            if (PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
-                DWORD readBytes = 0;
-                DWORD toRead = std::min<DWORD>(avail, sizeof(buffer));
-                if (ReadFile(readPipe, buffer, toRead, &readBytes, nullptr) && readBytes > 0) {
-                    result.output.append(buffer, readBytes);
-                }
-                continue;
+    // Feed stdin data (if any) and close the write end so the child observes EOF.
+    if (stdinWrite != nullptr) {
+        std::size_t writtenTotal = 0;
+        const std::size_t totalSize = stdinData->size();
+        while (writtenTotal < totalSize) {
+            DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(totalSize - writtenTotal, 4096));
+            DWORD writtenNow = 0;
+            if (!WriteFile(stdinWrite, stdinData->data() + writtenTotal, chunk, &writtenNow, nullptr) ||
+                writtenNow == 0) {
+                break;
             }
+            writtenTotal += writtenNow;
+        }
+        closeHandleSafe(stdinWrite);
+    }
+
+    bool waitFailed = false;
+    if (captureOutput) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        for (;;) {
+            // Always check timeout BEFORE draining pipes so continuous output
+            // can never starve timeout enforcement.
+            if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
+                result.timedOut = true;
+                terminateChildTree(job, pi.hProcess);
+                break;
+            }
+
+            (void)drainPipeNonBlocking(stdoutRead, result.stdOutput);
+            (void)drainPipeNonBlocking(stderrRead, result.stdError);
+
             DWORD waitRes = WaitForSingleObject(pi.hProcess, 10);
             if (waitRes == WAIT_OBJECT_0) {
-                // Drain remaining bytes after process exit.
-                DWORD readBytes = 0;
-                while (ReadFile(readPipe, buffer, sizeof(buffer), &readBytes, nullptr) &&
-                       readBytes > 0) {
-                    result.output.append(buffer, readBytes);
+                // Non-blocking final drain: never hangs if a detached child held pipe handles.
+                while (drainPipeNonBlocking(stdoutRead, result.stdOutput) ||
+                       drainPipeNonBlocking(stderrRead, result.stdError)) {
                 }
                 break;
             }
-            if (timeoutMs > 0 && std::chrono::steady_clock::now() >= deadline) {
-                result.timedOut = true;
-                if (job != nullptr) {
-                    TerminateJobObject(job, 1);
-                } else {
-                    TerminateProcess(pi.hProcess, 1);
-                }
-                WaitForSingleObject(pi.hProcess, INFINITE);
+            if (waitRes == WAIT_FAILED) {
+                waitFailed = true;
+                result.error = "WaitForSingleObject failed: " + formatWin32Error(GetLastError());
+                terminateChildTree(job, pi.hProcess);
                 break;
             }
         }
-        CloseHandle(readPipe);
-        readPipe = nullptr;
     } else {
         DWORD waitTime = (timeoutMs > 0) ? timeoutMs : INFINITE;
         DWORD waitRes = WaitForSingleObject(pi.hProcess, waitTime);
         if (waitRes == WAIT_TIMEOUT) {
             result.timedOut = true;
-            if (job != nullptr) {
-                TerminateJobObject(job, 1);
-            } else {
-                TerminateProcess(pi.hProcess, 1);
-            }
-            WaitForSingleObject(pi.hProcess, INFINITE);
+            terminateChildTree(job, pi.hProcess);
+        } else if (waitRes == WAIT_FAILED) {
+            waitFailed = true;
+            result.error = "WaitForSingleObject failed: " + formatWin32Error(GetLastError());
+            terminateChildTree(job, pi.hProcess);
         }
     }
 
-    DWORD exitCode = 0;
-    if (GetExitCodeProcess(pi.hProcess, &exitCode)) {
-        result.exitCode = static_cast<std::uint32_t>(exitCode);
+    closeHandleSafe(stdoutRead);
+    closeHandleSafe(stderrRead);
+
+    result.output = result.stdOutput;
+    if (!result.stdError.empty()) {
+        result.output += result.stdError;
     }
 
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    if (job != nullptr) CloseHandle(job);
+    if (!waitFailed && !result.timedOut) {
+        DWORD exitCode = 0;
+        if (!GetExitCodeProcess(pi.hProcess, &exitCode)) {
+            result.error = "GetExitCodeProcess failed: " + formatWin32Error(GetLastError());
+        } else {
+            result.exitCode = static_cast<std::uint32_t>(exitCode);
+            result.completed = true;
+        }
+    }
+
+    closeHandleSafe(pi.hThread);
+    closeHandleSafe(pi.hProcess);
+    closeHandleSafe(job);
     return result;
 #endif
 }
@@ -643,18 +772,40 @@ ProcessResult linkNativeExecutable(const ToolchainPaths& toolchain,
 }
 
 bool pathsReferToSameFile(const fs::path& a, const fs::path& b, std::string& errorOut) {
-    std::error_code ec;
-    if (fs::exists(a, ec) && !ec && fs::exists(b, ec) && !ec) {
-        bool eq = fs::equivalent(a, b, ec);
-        if (!ec) return eq;
-        errorOut = ec.message();
+    errorOut.clear();
+    std::error_code ecA;
+    std::error_code ecB;
+    const bool existsA = fs::exists(a, ecA);
+    if (ecA) {
+        errorOut = "failed to inspect path '" + pathToUtf8(a) + "': " + ecA.message();
         return false;
     }
+    const bool existsB = fs::exists(b, ecB);
+    if (ecB) {
+        errorOut = "failed to inspect path '" + pathToUtf8(b) + "': " + ecB.message();
+        return false;
+    }
+    if (existsA && existsB) {
+        std::error_code eqEc;
+        bool eq = fs::equivalent(a, b, eqEc);
+        if (eqEc) {
+            errorOut = "failed to compare paths '" + pathToUtf8(a) + "' and '" +
+                       pathToUtf8(b) + "': " + eqEc.message();
+            return false;
+        }
+        return eq;
+    }
 #ifdef _WIN32
-    return normalizeWindowsPathForComparison(a) == normalizeWindowsPathForComparison(b);
+    auto na = normalizeWindowsPathForComparison(a, errorOut);
+    if (!na) return false;
+    auto nb = normalizeWindowsPathForComparison(b, errorOut);
+    if (!nb) return false;
+    return *na == *nb;
 #else
+    std::error_code ec;
     fs::path na = fs::weakly_canonical(a, ec);
     if (ec) na = a.lexically_normal();
+    ec.clear();
     fs::path nb = fs::weakly_canonical(b, ec);
     if (ec) nb = b.lexically_normal();
     return na == nb;

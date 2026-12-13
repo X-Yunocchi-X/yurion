@@ -39,6 +39,14 @@ enum class BindingKind {
     ReturnResult,
 };
 
+enum class BuiltinIoKind {
+    PrintI32,
+    PrintBool,
+    PrintlnI32,
+    PrintlnBool,
+    ReadI32,
+};
+
 struct ExprType {
     Type base = Type::Error;
     ValueKind kind = ValueKind::Value;
@@ -94,6 +102,7 @@ struct SemaResult {
     std::unordered_map<const ForInStmt*, SymbolId> loopVarSymbols;
     std::unordered_map<const CallExpr*, std::size_t> callTargets;
     std::unordered_set<const CallExpr*> builtinClamps;
+    std::unordered_map<const CallExpr*, BuiltinIoKind> builtinIos;
     std::unordered_map<const FunctionDecl*, std::size_t> functionIndices;
     // Maps functions that declare `ensures` (with non-void return type) to the
     // SymbolId of their special `result` binding.

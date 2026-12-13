@@ -1,4 +1,13 @@
 #include "compiler.hpp"
+#include "toolchain.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 #include <iostream>
 #include <optional>
@@ -44,17 +53,32 @@ struct CliParseResult {
     std::string error;
 };
 
-CliParseResult parseCli(int argc, char** argv) {
+std::vector<std::string> collectUtf8Args(int argc, char** argv) {
+    std::vector<std::string> out;
+#ifdef _WIN32
+    int wargc = 0;
+    LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv != nullptr && wargc > 0) {
+        out.reserve(static_cast<std::size_t>(wargc - 1));
+        for (int i = 1; i < wargc; ++i) {
+            out.push_back(pathToUtf8(std::filesystem::path(wargv[i])));
+        }
+        LocalFree(wargv);
+        return out;
+    }
+#endif
+    out.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+    for (int i = 1; i < argc; ++i) {
+        out.emplace_back(argv[i]);
+    }
+    return out;
+}
+
+CliParseResult parseCli(const std::vector<std::string>& args) {
     CliParseResult res;
-    if (argc <= 1) {
+    if (args.empty()) {
         res.error = "missing input file (use --help for usage)";
         return res;
-    }
-
-    std::vector<std::string_view> args;
-    args.reserve(static_cast<std::size_t>(argc - 1));
-    for (int i = 1; i < argc; ++i) {
-        args.emplace_back(argv[i]);
     }
 
     if (args.size() == 1) {
@@ -142,7 +166,7 @@ CliParseResult parseCli(int argc, char** argv) {
                 res.error = "output path after '-o' must not be empty";
                 return res;
             }
-            res.options.outputPath = std::filesystem::path(outArg);
+            res.options.outputPath = utf8ToPath(outArg);
         } else if (arg.starts_with("-")) {
             res.error = "unknown option '" + std::string(arg) + "'";
             return res;
@@ -163,7 +187,7 @@ CliParseResult parseCli(int argc, char** argv) {
     if (emitMode.has_value()) {
         res.options.mode = *emitMode;
     }
-    res.options.inputPath = std::filesystem::path(inputs[0]);
+    res.options.inputPath = utf8ToPath(inputs[0]);
     res.action = ParseAction::Compile;
     return res;
 }
@@ -171,7 +195,8 @@ CliParseResult parseCli(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    CliParseResult parsed = parseCli(argc, argv);
+    const auto utf8Args = collectUtf8Args(argc, argv);
+    CliParseResult parsed = parseCli(utf8Args);
     if (parsed.action == ParseAction::ShowHelp) {
         printHelp(std::cout);
         return 0;
@@ -188,8 +213,14 @@ int main(int argc, char** argv) {
 
     CompilerResult result = executeCompiler(parsed.options);
     if (!result.ok) {
-        std::cerr << "[" << errorCategoryName(result.errorCategory) << "] "
-                  << result.message << '\n';
+        const bool alreadyFormatted = result.message.starts_with("error: ");
+        if (alreadyFormatted) {
+            std::cerr << "[" << errorCategoryName(result.errorCategory) << "]\n"
+                      << result.message << '\n';
+        } else {
+            std::cerr << "[" << errorCategoryName(result.errorCategory) << "] "
+                      << result.message << '\n';
+        }
         if (!result.detail.empty()) {
             std::cerr << result.detail;
             if (result.detail.back() != '\n') std::cerr << '\n';

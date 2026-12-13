@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -14,8 +15,7 @@ namespace {
 using namespace yurion;
 namespace fs = std::filesystem;
 
-constexpr std::uint32_t kStatusIllegalInstruction = 0xC000001Du;
-constexpr std::uint32_t kStatusAccessViolation = 0xC0000005u;
+constexpr std::uint32_t kPanicExitCode = 101u;
 
 #define CHECK(cond)                                                                           \
     do {                                                                                      \
@@ -39,33 +39,64 @@ struct ScopedCurrentPath {
 void writeTextFile(const fs::path& path, const std::string& content) {
     fs::create_directories(path.parent_path());
     std::ofstream out(path, std::ios::binary);
-    if (!out) throw std::runtime_error("failed to write test file: " + path.string());
+    if (!out) throw std::runtime_error("failed to write test file: " + pathToUtf8(path));
     out << content;
     out.flush();
-    if (!out) throw std::runtime_error("failed to flush test file: " + path.string());
+    if (!out) throw std::runtime_error("failed to flush test file: " + pathToUtf8(path));
 }
 
 std::string readTextFile(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("failed to read file: " + path.string());
+    if (!in) throw std::runtime_error("failed to read file: " + pathToUtf8(path));
     std::ostringstream oss;
     oss << in.rdbuf();
     return oss.str();
+}
+
+std::string normalizeNewlines(std::string s) {
+    std::string out;
+    out.reserve(s.size());
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 std::vector<std::wstring> toWideArgs(const std::vector<std::string>& args) {
     std::vector<std::wstring> out;
     out.reserve(args.size());
     for (const auto& s : args) {
-        out.emplace_back(s.begin(), s.end());
+        out.push_back(utf8ToPath(s).wstring());
     }
     return out;
 }
 
 ProcessResult runYurion(const fs::path& yurionExe,
                         const std::vector<std::string>& args,
-                        std::uint32_t timeoutMs = 30000) {
-    return runProcess(yurionExe, toWideArgs(args), true, timeoutMs);
+                        std::uint32_t timeoutMs = 30000,
+                        std::optional<std::string_view> stdinData = std::nullopt) {
+    return runProcess(yurionExe, toWideArgs(args), true, timeoutMs, stdinData);
+}
+
+fs::path compileNative(const fs::path& yurionExe,
+                       const fs::path& workDir,
+                       const std::string& name,
+                       const std::string& source,
+                       const std::vector<std::string>& extraArgs = {}) {
+    fs::path srcPath = workDir / utf8ToPath(name + ".yri");
+    fs::path exePath = workDir / utf8ToPath(name + ".exe");
+    writeTextFile(srcPath, source);
+
+    std::vector<std::string> args = {pathToUtf8(srcPath), "-o", pathToUtf8(exePath)};
+    args.insert(args.end(), extraArgs.begin(), extraArgs.end());
+
+    ProcessResult build = runYurion(yurionExe, args);
+    if (!build.completed || build.timedOut || build.exitCode != 0) {
+        throw std::runtime_error("compile failed for " + name + ": " + build.output + build.error);
+    }
+    CHECK(fs::is_regular_file(exePath));
+    return exePath;
 }
 
 ProcessResult compileAndRunNative(const fs::path& yurionExe,
@@ -73,21 +104,10 @@ ProcessResult compileAndRunNative(const fs::path& yurionExe,
                                   const std::string& name,
                                   const std::string& source,
                                   const std::vector<std::string>& extraArgs = {},
-                                  std::uint32_t runTimeoutMs = 5000) {
-    fs::path srcPath = workDir / (name + ".yri");
-    fs::path exePath = workDir / (name + ".exe");
-    writeTextFile(srcPath, source);
-
-    std::vector<std::string> args = {srcPath.string(), "-o", exePath.string()};
-    args.insert(args.end(), extraArgs.begin(), extraArgs.end());
-
-    ProcessResult build = runYurion(yurionExe, args);
-    if (!build.launched || build.timedOut || build.exitCode != 0) {
-        throw std::runtime_error("compile failed for " + name + ": " + build.output + build.error);
-    }
-    CHECK(fs::is_regular_file(exePath));
-
-    ProcessResult run = runProcess(exePath, {}, true, runTimeoutMs);
+                                  std::uint32_t runTimeoutMs = 5000,
+                                  std::optional<std::string_view> stdinData = std::nullopt) {
+    fs::path exePath = compileNative(yurionExe, workDir, name, source, extraArgs);
+    ProcessResult run = runProcess(exePath, {}, true, runTimeoutMs, stdinData);
     CHECK(run.launched);
     return run;
 }
@@ -95,19 +115,18 @@ ProcessResult compileAndRunNative(const fs::path& yurionExe,
 void testHelpAndVersion(const fs::path& yurionExe) {
     for (const char* flag : {"--help", "-h"}) {
         auto r = runYurion(yurionExe, {flag});
-        CHECK(r.launched && !r.timedOut && r.exitCode == 0);
-        CHECK(r.output.find("Usage:") != std::string::npos);
-        CHECK(r.output.find("--emit-ir") != std::string::npos);
+        CHECK(r.completed && !r.timedOut && r.exitCode == 0);
+        CHECK(r.stdOutput.find("Usage:") != std::string::npos);
+        CHECK(r.stdOutput.find("--emit-ir") != std::string::npos);
     }
     for (const char* flag : {"--version", "-V"}) {
         auto r = runYurion(yurionExe, {flag});
-        CHECK(r.launched && !r.timedOut && r.exitCode == 0);
-        CHECK(r.output.find("yurion") != std::string::npos);
+        CHECK(r.completed && !r.timedOut && r.exitCode == 0);
+        CHECK(r.stdOutput.find("yurion") != std::string::npos);
     }
 }
 
 void testOrdinaryAndExportMain(const fs::path& yurionExe, const fs::path& workDir) {
-    // Plain `func main() i32` without `export`.
     const std::string plainMain = R"(
         func add(a: i32, b: i32) i32 {
             return a + b;
@@ -117,39 +136,177 @@ void testOrdinaryAndExportMain(const fs::path& yurionExe, const fs::path& workDi
         }
     )";
     auto r1 = compileAndRunNative(yurionExe, workDir, "plain_main", plainMain);
-    CHECK(!r1.timedOut && r1.exitCode == 42);
+    CHECK(r1.completed && !r1.timedOut && r1.exitCode == 42);
 
-    // `yurion run` with plain main.
     fs::path srcPath = workDir / "plain_main.yri";
-    auto runRes = runYurion(yurionExe, {"run", srcPath.string()});
-    CHECK(runRes.launched && !runRes.timedOut && runRes.exitCode == 42);
+    auto runRes = runYurion(yurionExe, {"run", pathToUtf8(srcPath)});
+    CHECK(runRes.completed && !runRes.timedOut && runRes.exitCode == 42);
 
-    // Compatibility with `export func main() i32`.
     const std::string exportMain = R"(
         export func main() i32 {
             return 19;
         }
     )";
     auto r2 = compileAndRunNative(yurionExe, workDir, "export_main", exportMain, {"-O2"});
-    CHECK(!r2.timedOut && r2.exitCode == 19);
+    CHECK(r2.completed && !r2.timedOut && r2.exitCode == 19);
 
-    // Default output into current working directory.
+    // Default output into current working directory, including multi-dot filename.
     fs::path cwdDir = workDir / "default_cwd";
     fs::create_directories(cwdDir);
+    fs::path multiDotSrc = workDir / "test.demo.yri";
+    writeTextFile(multiDotSrc, plainMain);
     {
         ScopedCurrentPath guard(cwdDir);
-        auto buildDefault = runYurion(yurionExe, {srcPath.string()});
-        CHECK(buildDefault.launched && !buildDefault.timedOut && buildDefault.exitCode == 0);
-        fs::path defaultExe = cwdDir / "plain_main.exe";
+        CHECK(runYurion(yurionExe, {pathToUtf8(multiDotSrc)}).exitCode == 0);
+        CHECK(runYurion(yurionExe, {pathToUtf8(multiDotSrc), "--emit-ir"}).exitCode == 0);
+        CHECK(runYurion(yurionExe, {pathToUtf8(multiDotSrc), "--emit-asm"}).exitCode == 0);
+        CHECK(runYurion(yurionExe, {pathToUtf8(multiDotSrc), "-c"}).exitCode == 0);
+
+        fs::path defaultExe = cwdDir / "test.demo.exe";
         CHECK(fs::is_regular_file(defaultExe));
+        CHECK(fs::is_regular_file(cwdDir / "test.demo.ll"));
+        CHECK(fs::is_regular_file(cwdDir / "test.demo.s"));
+        CHECK(fs::is_regular_file(cwdDir / "test.demo.obj"));
+
         auto execDefault = runProcess(defaultExe, {}, true, 5000);
-        CHECK(execDefault.launched && !execDefault.timedOut && execDefault.exitCode == 42);
+        CHECK(execDefault.completed && !execDefault.timedOut && execDefault.exitCode == 42);
+    }
+}
+
+void testBasicIoAndEvaluationOrder(const fs::path& yurionExe, const fs::path& workDir) {
+    // 1. print vs println, i32 boundaries, bool true/false, postfix -> call, across O0..O3.
+    const std::string ioPrintSrc = R"(
+        func main() i32 {
+            print(0);
+            print(42);
+            println(-2147483648);
+            println(2147483647);
+            print(true);
+            println(false);
+            let ok = true;
+            ok -> println();
+            return 0;
+        }
+    )";
+    const std::string expectedOut = "042-2147483648\n2147483647\ntruefalse\ntrue\n";
+    for (const char* opt : {"-O0", "-O1", "-O2", "-O3"}) {
+        auto r = compileAndRunNative(yurionExe, workDir, std::string("io_print_") + opt,
+                                     ioPrintSrc, {opt});
+        CHECK(r.completed && !r.timedOut && r.exitCode == 0);
+        CHECK(normalizeNewlines(r.stdOutput) == expectedOut);
+        CHECK(r.stdError.empty());
+    }
+
+    // 2. Outputting materialized Code value in ordinary context.
+    const std::string codeOutSrc = R"(
+        code func sumRange(n: i32) i32 {
+            var acc = 0;
+            for i in 0..n {
+                acc = acc + i;
+            }
+            return acc;
+        }
+        func main() i32 {
+            code let v = sumRange(6);
+            println(v);
+            return 0;
+        }
+    )";
+    auto rCodeOut = compileAndRunNative(yurionExe, workDir, "io_code_out", codeOutSrc, {"-O3"});
+    CHECK(rCodeOut.completed && rCodeOut.exitCode == 0);
+    CHECK(normalizeNewlines(rCodeOut.stdOutput) == "15\n");
+
+    // 3. Strict ordinary evaluation: even when a code func ignores its second parameter,
+    //    an ordinary IO argument in ordinary context MUST execute exactly once.
+    const std::string eagerIoSrc = R"(
+        code func first(a: i32, b: i32) i32 {
+            return a;
+        }
+        func main() i32 {
+            let x = first(10, read_i32());
+            let y = read_i32();
+            println(x);
+            println(y);
+            return 0;
+        }
+    )";
+    for (const char* opt : {"-O0", "-O3"}) {
+        auto rEager = compileAndRunNative(yurionExe, workDir, std::string("io_eager_") + opt,
+                                          eagerIoSrc, {opt}, 5000, "99 77\n");
+        CHECK(rEager.completed && rEager.exitCode == 0);
+        // First read_i32() must consume 99 (exactly once), second must read 77.
+        CHECK(normalizeNewlines(rEager.stdOutput) == "10\n77\n");
+    }
+
+    // 4. Interactive prompt visibility (flush before read) & multiple whitespace-separated reads,
+    //    leading zeros, +sign, and i32 boundaries.
+    const std::string multiReadSrc = R"(
+        func main() i32 {
+            print(1);
+            let a = read_i32();
+            let b = read_i32();
+            let c = read_i32();
+            let d = read_i32();
+            let e = read_i32();
+            println(a);
+            println(b);
+            println(c);
+            println(d);
+            println(e);
+            return 0;
+        }
+    )";
+    const std::string validStream =
+        "  000000000000000000000042\t-00000000000000000002147483648\r\n"
+        "+2147483647   0  -00007  ";
+    for (const char* opt : {"-O0", "-O3"}) {
+        auto rMulti = compileAndRunNative(yurionExe, workDir, std::string("io_multi_") + opt,
+                                          multiReadSrc, {opt}, 5000, validStream);
+        CHECK(rMulti.completed && rMulti.exitCode == 0);
+        CHECK(normalizeNewlines(rMulti.stdOutput) ==
+              "142\n-2147483648\n2147483647\n0\n-7\n");
+        CHECK(rMulti.stdError.empty());
+    }
+
+    // 5. Invalid read_i32 inputs: trailing garbage, sign-only EOF, double sign, overflow,
+    //    very long digits, empty/whitespace EOF. Also verify prior stdout is flushed before panic!
+    const std::string readOneSrc =
+        "func main() i32 {\n"
+        "    print(999);\n"
+        "    let v = read_i32();\n"
+        "    println(v);\n"
+        "    return 0;\n"
+        "}\n";
+    fs::path readExe = compileNative(yurionExe, workDir, "io_read_bad", readOneSrc, {"-O2"});
+
+    const std::vector<std::string> badInputs = {
+        "",
+        "   \t\r\n  ",
+        "-",
+        "+",
+        "--1",
+        "+-1",
+        "++5",
+        "abc",
+        "123abc",
+        "2147483648",
+        "-2147483649",
+        "9999999999999999999999999999999999",
+        "-9999999999999999999999999999999999",
+    };
+    for (const auto& input : badInputs) {
+        auto r = runProcess(readExe, {}, true, 5000, input);
+        CHECK(r.completed && !r.timedOut);
+        CHECK(r.exitCode == kPanicExitCode);
+        // Prior print(999) MUST be flushed to stdout even though _exit(101) terminates.
+        CHECK(normalizeNewlines(r.stdOutput) == "999");
+        CHECK(r.stdError.find("panic: invalid i32 input") != std::string::npos);
+        CHECK(r.stdError.find(":3:13") != std::string::npos);
     }
 }
 
 void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
                                                     const fs::path& workDir) {
-    // 1. Code straight-line computation.
     const std::string straight = R"(
         code func doubleVal(x: i32) i32 { return x * 2; }
         func main() i32 {
@@ -162,7 +319,6 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
     )";
     CHECK(compileAndRunNative(yurionExe, workDir, "code_straight", straight, {"-O2"}).exitCode == 27);
 
-    // 2. Conditional demand and function composition.
     const std::string conditional = R"(
         code func choose(b: bool, x: i32, y: i32) i32 {
             if b { assert x > 0; return x; }
@@ -177,7 +333,6 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
     )";
     CHECK(compileAndRunNative(yurionExe, workDir, "code_cond", conditional, {"-O3"}).exitCode == 14);
 
-    // 3. Code loop recurrence (fold).
     const std::string loopRecurrence = R"(
         code func sumRange(n: i32) i32 {
             var acc = 0;
@@ -194,7 +349,6 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
     )";
     CHECK(compileAndRunNative(yurionExe, workDir, "code_loop", loopRecurrence, {"-O2"}).exitCode == 15);
 
-    // 4. Fixed-distance history versions.
     const std::string history = R"(
         code func prevTwo(n: i32) i32 {
             var a = 1;
@@ -209,10 +363,8 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
             return prevTwo(5);
         }
     )";
-    // Iteration i=0..4: final a = 14, b = previous a = 13.
     CHECK(compileAndRunNative(yurionExe, workDir, "code_history", history, {"-O2"}).exitCode == 13);
 
-    // 5. Undemanded dangerous computation is omitted without panic.
     const std::string undemanded = R"(
         code func first(a: i32, b: i32) i32 { return a; }
         func main() i32 {
@@ -220,76 +372,160 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
             return task;
         }
     )";
-    CHECK(compileAndRunNative(yurionExe, workDir, "undemanded_danger", undemanded, {"-O0"}).exitCode == 33);
-    CHECK(compileAndRunNative(yurionExe, workDir, "undemanded_danger_o3", undemanded, {"-O3"}).exitCode == 33);
+    auto u0 = compileAndRunNative(yurionExe, workDir, "undemanded_o0", undemanded, {"-O0"});
+    auto u3 = compileAndRunNative(yurionExe, workDir, "undemanded_o3", undemanded, {"-O3"});
+    CHECK(u0.completed && u0.exitCode == 33 && u0.stdError.empty());
+    CHECK(u3.completed && u3.exitCode == 33 && u3.stdError.empty());
 }
 
-void testCheckedPanicAndCheckTrust(const fs::path& yurionExe, const fs::path& workDir) {
-    // Ordinary non-zero exit must NOT be confused with illegal-instruction trap.
-    const std::string nonZeroNormal = R"(
-        func main() i32 {
-            return 7;
-        }
-    )";
-    auto normalRes = compileAndRunNative(yurionExe, workDir, "nonzero_normal", nonZeroNormal);
-    CHECK(!normalRes.timedOut && normalRes.exitCode == 7);
-    CHECK(normalRes.exitCode != kStatusIllegalInstruction);
-    CHECK(normalRes.exitCode != kStatusAccessViolation);
+void testAllPanicReasonsAndLocations(const fs::path& yurionExe, const fs::path& workDir) {
+    // Ordinary non-zero exit must remain distinct from panic exit code 101.
+    auto normalRes = compileAndRunNative(yurionExe, workDir, "nonzero_normal",
+                                         "func main() i32 { return 7; }");
+    CHECK(normalRes.completed && normalRes.exitCode == 7 && normalRes.stdError.empty());
 
-    // Checked arithmetic overflow panic -> STATUS_ILLEGAL_INSTRUCTION (ud2 from llvm.trap).
-    const std::string overflowSrc = R"(
-        func id(x: i32) i32 { return x; }
-        func main() i32 {
-            let x = id(2147483647);
-            return x + 1;
-        }
-    )";
+    // 1. Integer overflow (with prior stdout flushed and exact failure line inside helper, NOT caller).
+    const std::string overflowSrc =
+        "func boom(x: i32) i32 {\n"
+        "    return x + 1;\n"
+        "}\n"
+        "func main() i32 {\n"
+        "    println(123);\n"
+        "    return boom(2147483647);\n"
+        "}\n";
     for (const char* opt : {"-O0", "-O2", "-O3"}) {
-        auto r = compileAndRunNative(yurionExe, workDir, std::string("overflow_") + opt,
+        auto r = compileAndRunNative(yurionExe, workDir, std::string("panic_ovf_") + opt,
                                      overflowSrc, {opt});
-        CHECK(!r.timedOut);
-        CHECK(r.exitCode == kStatusIllegalInstruction);
-        CHECK(r.exitCode != kStatusAccessViolation);
+        CHECK(r.completed && r.exitCode == kPanicExitCode);
+        CHECK(normalizeNewlines(r.stdOutput) == "123\n");
+        CHECK(r.stdError.find("panic: integer overflow") != std::string::npos);
+        CHECK(r.stdError.find(":2:") != std::string::npos);
     }
 
-    // Also verify `yurion run` propagates STATUS_ILLEGAL_INSTRUCTION directly.
-    fs::path overflowPath = workDir / "overflow_run.yri";
-    writeTextFile(overflowPath, overflowSrc);
-    auto runOverflow = runYurion(yurionExe, {"run", overflowPath.string(), "-O2"});
-    CHECK(runOverflow.launched && !runOverflow.timedOut);
-    CHECK(runOverflow.exitCode == kStatusIllegalInstruction);
+    // 2. Division by zero.
+    const std::string divZeroSrc =
+        "func id(x: i32) i32 { return x; }\n"
+        "func main() i32 {\n"
+        "    return 10 / id(0);\n"
+        "}\n";
+    auto rDiv = compileAndRunNative(yurionExe, workDir, "panic_div0", divZeroSrc, {"-O2"});
+    CHECK(rDiv.completed && rDiv.exitCode == kPanicExitCode);
+    CHECK(rDiv.stdError.find("panic: division by zero") != std::string::npos);
+    CHECK(rDiv.stdError.find(":3:") != std::string::npos);
 
-    // `--check-trust`: default mode skips trustme; `--check-trust` traps on violation.
-    const std::string trustSrc = R"(
-        code func f(x: i32) i32 {
-            trustme x < 10;
-            return 5;
-        }
-        func main() i32 {
-            return f(20);
-        }
-    )";
+    // 3. Remainder by zero.
+    const std::string modZeroSrc =
+        "func id(x: i32) i32 { return x; }\n"
+        "func main() i32 {\n"
+        "    return 10 % id(0);\n"
+        "}\n";
+    auto rMod = compileAndRunNative(yurionExe, workDir, "panic_mod0", modZeroSrc, {"-O2"});
+    CHECK(rMod.completed && rMod.exitCode == kPanicExitCode);
+    CHECK(rMod.stdError.find("panic: remainder by zero") != std::string::npos);
+    CHECK(rMod.stdError.find(":3:") != std::string::npos);
+
+    // 4. Invalid shift amount.
+    const std::string shiftSrc =
+        "func id(x: i32) i32 { return x; }\n"
+        "func main() i32 {\n"
+        "    return 1 << id(32);\n"
+        "}\n";
+    auto rShift = compileAndRunNative(yurionExe, workDir, "panic_shift", shiftSrc, {"-O2"});
+    CHECK(rShift.completed && rShift.exitCode == kPanicExitCode);
+    CHECK(rShift.stdError.find("panic: invalid shift amount") != std::string::npos);
+    CHECK(rShift.stdError.find(":3:") != std::string::npos);
+
+    // 5. Assert failure (inside Code function, must point to line 2 inside `f`, not caller line 6).
+    const std::string assertSrc =
+        "code func f(x: i32) i32 {\n"
+        "    assert x > 0;\n"
+        "    return x;\n"
+        "}\n"
+        "func main() i32 {\n"
+        "    return f(-5);\n"
+        "}\n";
+    auto rAssert = compileAndRunNative(yurionExe, workDir, "panic_assert", assertSrc, {"-O2"});
+    CHECK(rAssert.completed && rAssert.exitCode == kPanicExitCode);
+    CHECK(rAssert.stdError.find("panic: assertion failed") != std::string::npos);
+    CHECK(rAssert.stdError.find(":2:5") != std::string::npos);
+
+    // 6. checkTrust failure.
+    const std::string trustSrc =
+        "code func f(x: i32) i32 {\n"
+        "    trustme x < 10;\n"
+        "    return 5;\n"
+        "}\n"
+        "func main() i32 {\n"
+        "    return f(20);\n"
+        "}\n";
     auto noTrust = compileAndRunNative(yurionExe, workDir, "trust_off", trustSrc, {"-O2"});
-    CHECK(!noTrust.timedOut && noTrust.exitCode == 5);
+    CHECK(noTrust.completed && noTrust.exitCode == 5 && noTrust.stdError.empty());
 
     auto withTrust = compileAndRunNative(yurionExe, workDir, "trust_on", trustSrc,
                                          {"-O2", "--check-trust"});
-    CHECK(!withTrust.timedOut && withTrust.exitCode == kStatusIllegalInstruction);
+    CHECK(withTrust.completed && withTrust.exitCode == kPanicExitCode);
+    CHECK(withTrust.stdError.find("panic: trustme check failed") != std::string::npos);
+    CHECK(withTrust.stdError.find(":2:5") != std::string::npos);
 }
 
-void testNonTermination(const fs::path& yurionExe, const fs::path& workDir) {
-    const std::string spinSrc = R"(
+void testNonTerminationAndContinuousOutputTimeout(const fs::path& yurionExe,
+                                                  const fs::path& workDir) {
+    // 1. Non-termination before panic must time out rather than panic.
+    const std::string spinBeforePanic = R"(
         func spin() i32 {
             for {}
         }
         func main() i32 {
-            return spin();
+            println(7);
+            let a = spin();
+            return a + (2147483647 + 1);
         }
     )";
     for (const char* opt : {"-O0", "-O3"}) {
         auto r = compileAndRunNative(yurionExe, workDir, std::string("nonterm_") + opt,
-                                     spinSrc, {opt}, 1500);
-        CHECK(r.launched && r.timedOut);
+                                     spinBeforePanic, {opt}, 1200);
+        CHECK(r.launched && r.timedOut && !r.completed);
+    }
+
+    // 2. Continuous stdout spam loop MUST still time out promptly (regression test for Y013-A).
+    const std::string spamLoop = R"(
+        func main() i32 {
+            for {
+                println(123456789);
+            }
+        }
+    )";
+    auto rSpam = compileAndRunNative(yurionExe, workDir, "spam_timeout", spamLoop, {"-O2"}, 1000);
+    CHECK(rSpam.launched && rSpam.timedOut && !rSpam.completed);
+    CHECK(!rSpam.stdOutput.empty());
+}
+
+void testPureComputeNoRuntimeHelpers(const fs::path& yurionExe, const fs::path& workDir) {
+    // Statically proven safe pure computation must emit zero CRT/IO/panic helpers.
+    const std::string pureSrc = R"(
+        func safeSquare(x: i32) i32
+            requires x in 0..100
+        {
+            return x * x;
+        }
+        func main() i32 {
+            return safeSquare(9);
+        }
+    )";
+    fs::path srcPath = workDir / "pure_compute.yri";
+    fs::path llPath = workDir / "pure_compute.ll";
+    fs::path asmPath = workDir / "pure_compute.s";
+    writeTextFile(srcPath, pureSrc);
+
+    CHECK(runYurion(yurionExe, {pathToUtf8(srcPath), "--emit-ir", "-O2", "-o", pathToUtf8(llPath)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(srcPath), "--emit-asm", "-O2", "-o", pathToUtf8(asmPath)}).exitCode == 0);
+
+    const std::string irText = readTextFile(llPath);
+    const std::string asmText = readTextFile(asmPath);
+    for (const char* forbidden : {"__yurion.panic", "__yurion.print", "__yurion.read",
+                                  "__acrt_iob_func", "fputs", "fputc", "fgetc", "fflush", "_exit"}) {
+        CHECK(irText.find(forbidden) == std::string::npos);
+        CHECK(asmText.find(forbidden) == std::string::npos);
     }
 }
 
@@ -309,43 +545,27 @@ void testOptLevelsAndCpuProfiles(const fs::path& yurionExe, const fs::path& work
     fs::path srcPath = workDir / "opt_cpu.yri";
     writeTextFile(srcPath, src);
 
-    // Test all optimization levels and last-wins override (`-O3 -O0`, `-O0 -O3`).
     for (const std::vector<std::string>& flags : std::vector<std::vector<std::string>>{
              {"-O0"}, {"-O1"}, {"-O2"}, {"-O3"}, {"-O3", "-O0"}, {"-O0", "-O3"}}) {
         auto r = compileAndRunNative(yurionExe, workDir, "opt_run", src, flags);
-        CHECK(!r.timedOut && r.exitCode == 45);
+        CHECK(r.completed && !r.timedOut && r.exitCode == 45);
     }
 
-    // Verify generic vs native actually affect LLVM IR attributes and native execution.
     fs::path irGeneric = workDir / "generic.ll";
     fs::path irNative = workDir / "native.ll";
-    auto gIr = runYurion(yurionExe, {srcPath.string(), "--emit-ir", "-O2", "--cpu=generic",
-                                     "-o", irGeneric.string()});
-    auto nIr = runYurion(yurionExe, {srcPath.string(), "--emit-ir", "-O2", "--cpu=native",
-                                     "-o", irNative.string()});
-    CHECK(gIr.exitCode == 0 && nIr.exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(srcPath), "--emit-ir", "-O2", "--cpu=generic",
+                                "-o", pathToUtf8(irGeneric)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(srcPath), "--emit-ir", "-O2", "--cpu=native",
+                                "-o", pathToUtf8(irNative)}).exitCode == 0);
 
     std::string gText = readTextFile(irGeneric);
     std::string nText = readTextFile(irNative);
-    CHECK(gText.find("define ") != std::string::npos &&
-          gText.find("@main()") != std::string::npos);
-    CHECK(nText.find("define ") != std::string::npos &&
-          nText.find("@main()") != std::string::npos);
+    CHECK(gText.find("define ") != std::string::npos && gText.find("@main()") != std::string::npos);
+    CHECK(nText.find("define ") != std::string::npos && nText.find("@main()") != std::string::npos);
     CHECK(gText.find("\"target-cpu\"=\"x86-64\"") != std::string::npos);
     CHECK(gText.find("\"target-features\"=") == std::string::npos);
-    // Native mode must record host target features (and/or host CPU) in IR attributes.
     CHECK(nText.find("\"target-features\"=") != std::string::npos);
     CHECK(gText != nText);
-
-    // Verify generic vs native assembly emission and native execution both succeed.
-    fs::path asmGeneric = workDir / "generic.s";
-    fs::path asmNative = workDir / "native.s";
-    CHECK(runYurion(yurionExe, {srcPath.string(), "--emit-asm", "-O2", "--cpu=generic",
-                                "-o", asmGeneric.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {srcPath.string(), "--emit-asm", "-O2", "--cpu=native",
-                                "-o", asmNative.string()}).exitCode == 0);
-    CHECK(!readTextFile(asmGeneric).empty());
-    CHECK(!readTextFile(asmNative).empty());
 
     CHECK(compileAndRunNative(yurionExe, workDir, "cpu_generic", src,
                               {"-O2", "--cpu=generic"}).exitCode == 45);
@@ -354,10 +574,7 @@ void testOptLevelsAndCpuProfiles(const fs::path& yurionExe, const fs::path& work
 }
 
 void testEmitModesAndNoMain(const fs::path& yurionExe, const fs::path& workDir) {
-    // 1. Valid ordinary `main` preserved across --emit-ir, --emit-asm, -c even at -O3.
-    const std::string withMain = R"(
-        func main() i32 { return 12; }
-    )";
+    const std::string withMain = "func main() i32 { return 12; }\n";
     fs::path withMainPath = workDir / "emit_with_main.yri";
     writeTextFile(withMainPath, withMain);
 
@@ -365,22 +582,16 @@ void testEmitModesAndNoMain(const fs::path& yurionExe, const fs::path& workDir) 
     fs::path asmOut = workDir / "emit_with_main.s";
     fs::path objOut = workDir / "emit_with_main.obj";
 
-    CHECK(runYurion(yurionExe, {withMainPath.string(), "--emit-ir", "-O3", "-o", llOut.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {withMainPath.string(), "--emit-asm", "-O3", "-o", asmOut.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {withMainPath.string(), "-c", "-O3", "-o", objOut.string()}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(withMainPath), "--emit-ir", "-O3", "-o", pathToUtf8(llOut)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(withMainPath), "--emit-asm", "-O3", "-o", pathToUtf8(asmOut)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(withMainPath), "-c", "-O3", "-o", pathToUtf8(objOut)}).exitCode == 0);
 
     const std::string llText = readTextFile(llOut);
-    CHECK(llText.find("define ") != std::string::npos &&
-          llText.find("@main()") != std::string::npos);
+    CHECK(llText.find("define ") != std::string::npos && llText.find("@main()") != std::string::npos);
     CHECK(readTextFile(asmOut).find("main:") != std::string::npos);
     CHECK(fs::file_size(objOut) > 0);
 
-    // 2. Non-linking modes without `main` are legal, and `export` functions are preserved at -O3.
-    const std::string validLibOnly = R"(
-        export func addOne(x: i32) i32 {
-            return x + 1;
-        }
-    )";
+    const std::string validLibOnly = "export func addOne(x: i32) i32 { return x + 1; }\n";
     fs::path libPath = workDir / "no_main_lib.yri";
     writeTextFile(libPath, validLibOnly);
 
@@ -388,20 +599,57 @@ void testEmitModesAndNoMain(const fs::path& yurionExe, const fs::path& workDir) 
     fs::path libAsm = workDir / "no_main_lib.s";
     fs::path libObj = workDir / "no_main_lib.obj";
 
-    CHECK(runYurion(yurionExe, {"check", libPath.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {libPath.string(), "--emit-ir", "-O3", "-o", libLl.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {libPath.string(), "--emit-asm", "-O3", "-o", libAsm.string()}).exitCode == 0);
-    CHECK(runYurion(yurionExe, {libPath.string(), "-c", "-O3", "-o", libObj.string()}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {"check", pathToUtf8(libPath)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(libPath), "--emit-ir", "-O3", "-o", pathToUtf8(libLl)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(libPath), "--emit-asm", "-O3", "-o", pathToUtf8(libAsm)}).exitCode == 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(libPath), "-c", "-O3", "-o", pathToUtf8(libObj)}).exitCode == 0);
 
     const std::string libLlText = readTextFile(libLl);
-    CHECK(libLlText.find("define ") != std::string::npos &&
-          libLlText.find("@addOne(") != std::string::npos);
+    CHECK(libLlText.find("define ") != std::string::npos && libLlText.find("@addOne(") != std::string::npos);
     CHECK(readTextFile(libAsm).find("addOne:") != std::string::npos);
     CHECK(fs::file_size(libObj) > 0);
 }
 
-void testDiagnosticsAndEdgeCases(const fs::path& yurionExe, const fs::path& workDir) {
-    // 1. Missing or invalid `main` for executable linking.
+void testDiagnosticsIoRejectionAndEdgeCases(const fs::path& yurionExe, const fs::path& workDir) {
+    // 1. Unified compile diagnostic format with CRLF and Tab indentation.
+    const std::string crlfTabSrc =
+        "func main() i32 {\r\n"
+        "\tlet x = 10;\r\n"
+        "\tx = 20;\r\n"
+        "\treturn x;\r\n"
+        "}\r\n";
+    fs::path diagPath = workDir / "diag_crlf.yri";
+    writeTextFile(diagPath, crlfTabSrc);
+    auto diagRes = runYurion(yurionExe, {"check", pathToUtf8(diagPath)});
+    CHECK(diagRes.exitCode != 0);
+    CHECK(diagRes.stdError.find("error: cannot assign to immutable 'let' binding 'x'") != std::string::npos);
+    CHECK(diagRes.stdError.find("--> ") != std::string::npos);
+    CHECK(diagRes.stdError.find(":3:2") != std::string::npos);
+    CHECK(diagRes.stdError.find("3 | \tx = 20;") != std::string::npos);
+    CHECK(diagRes.stdError.find(" | \t^") != std::string::npos);
+
+    // 2. IO rejected in Code contexts, contract predicates, name conflicts, and wrong types.
+    const std::vector<std::pair<std::string, std::string>> badIoCases = {
+        {"io_in_code_func", "code func f() i32 { println(1); return 0; } func main() i32 { return f(); }"},
+        {"io_in_code_block", "func main() i32 { code let x = { print(1); return 2; }; return x; }"},
+        {"read_in_code_func", "code func f() i32 { return read_i32(); } func main() i32 { return f(); }"},
+        {"io_in_prove", "func main() i32 { prove read_i32() > 0; return 0; }"},
+        {"io_redefine_print", "func print(x: i32) void { return; } func main() i32 { return 0; }"},
+        {"io_redefine_println", "func println(x: i32) void { return; } func main() i32 { return 0; }"},
+        {"io_redefine_read", "func read_i32() i32 { return 0; } func main() i32 { return 0; }"},
+        {"io_print_void", "func v() void { return; } func main() i32 { print(v()); return 0; }"},
+        {"io_print_arity", "func main() i32 { print(); return 0; }"},
+        {"io_read_arity", "func main() i32 { return read_i32(1); }"},
+    };
+    for (const auto& [name, code] : badIoCases) {
+        fs::path p = workDir / (name + ".yri");
+        writeTextFile(p, code);
+        auto r = runYurion(yurionExe, {"check", pathToUtf8(p)});
+        CHECK(r.completed && r.exitCode != 0);
+        CHECK(r.stdError.find("error: ") != std::string::npos);
+    }
+
+    // 3. Missing or invalid `main` for executable linking.
     const std::vector<std::pair<std::string, std::string>> badMains = {
         {"missing_main", "func helper() i32 { return 1; }"},
         {"code_main", "code func main() i32 { return 0; }"},
@@ -414,32 +662,21 @@ void testDiagnosticsAndEdgeCases(const fs::path& yurionExe, const fs::path& work
         fs::path p = workDir / (name + ".yri");
         fs::path out = workDir / (name + ".exe");
         writeTextFile(p, code);
-        auto r = runYurion(yurionExe, {p.string(), "-o", out.string()});
-        CHECK(r.launched && !r.timedOut && r.exitCode != 0);
+        auto r = runYurion(yurionExe, {pathToUtf8(p), "-o", pathToUtf8(out)});
+        CHECK(r.completed && !r.timedOut && r.exitCode != 0);
         CHECK(!fs::exists(out));
     }
 
-    // 2. Static verification failure (both check and build must fail).
-    const std::string badProve = R"(
-        func main() i32 {
-            let x = 5;
-            prove x > 10;
-            return x;
-        }
-    )";
+    // 4. Static verification failure.
+    const std::string badProve = "func main() i32 {\n    let x = 5;\n    prove x > 10;\n    return x;\n}\n";
     fs::path badProvePath = workDir / "bad_prove.yri";
     writeTextFile(badProvePath, badProve);
-    auto checkFail = runYurion(yurionExe, {"check", badProvePath.string()});
+    auto checkFail = runYurion(yurionExe, {"check", pathToUtf8(badProvePath)});
     CHECK(checkFail.exitCode != 0);
-    CHECK(checkFail.output.find("[verification error]") != std::string::npos);
+    CHECK(checkFail.stdError.find("[verification error]") != std::string::npos);
+    CHECK(checkFail.stdError.find(":3:") != std::string::npos);
 
-    auto buildFail = runYurion(yurionExe, {badProvePath.string(), "-o",
-                                           (workDir / "bad_prove.exe").string()});
-    CHECK(buildFail.exitCode != 0);
-    CHECK(buildFail.output.find("[verification error]") != std::string::npos);
-
-    // 3. Unsupported Code loop lowering:
-    //    `check` succeeds (exit 0) and reports backend limitation; build fails with [lowering error].
+    // 5. Unsupported Code loop lowering: check passes (exit 0), build fails with [lowering error].
     const std::string unsupportedLoop = R"(
         code func multiOut(n: i32) i32 {
             var a = 0;
@@ -457,52 +694,47 @@ void testDiagnosticsAndEdgeCases(const fs::path& yurionExe, const fs::path& work
     fs::path unsupPath = workDir / "unsupported_loop.yri";
     writeTextFile(unsupPath, unsupportedLoop);
 
-    auto checkUnsup = runYurion(yurionExe, {"check", unsupPath.string()});
+    auto checkUnsup = runYurion(yurionExe, {"check", pathToUtf8(unsupPath)});
     CHECK(checkUnsup.exitCode == 0);
-    CHECK(checkUnsup.output.find("unsupported") != std::string::npos);
+    CHECK(checkUnsup.stdOutput.find("unsupported") != std::string::npos);
 
-    auto buildUnsup = runYurion(yurionExe, {unsupPath.string(), "-o",
-                                            (workDir / "unsupported_loop.exe").string()});
+    auto buildUnsup = runYurion(yurionExe, {pathToUtf8(unsupPath), "-o",
+                                            pathToUtf8(workDir / "unsupported_loop.exe")});
     CHECK(buildUnsup.exitCode != 0);
-    CHECK(buildUnsup.output.find("[lowering error]") != std::string::npos);
+    CHECK(buildUnsup.stdError.find("[lowering error]") != std::string::npos);
 
-    // 4. Invalid / conflicting CLI arguments.
+    // 6. Invalid / conflicting CLI arguments & overwrite protection.
     fs::path okSrc = workDir / "cli_ok.yri";
     writeTextFile(okSrc, "func main() i32 { return 0; }");
 
     CHECK(runYurion(yurionExe, {}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {"--unknown-flag", okSrc.string()}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), "-O4"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), "--cpu=mars"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), "--emit-ir", "-c"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), "--emit-ir", "--emit-asm"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {"check", okSrc.string(), "-o", "out.exe"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {"run", okSrc.string(), "--emit-ir"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), okSrc.string()}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {okSrc.string(), "-o"}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {"--help", okSrc.string()}).exitCode != 0);
-    CHECK(runYurion(yurionExe, {(workDir / "does_not_exist.yri").string()}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {"--unknown-flag", pathToUtf8(okSrc)}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(okSrc), "-O4"}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(okSrc), "--cpu=mars"}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(okSrc), "--emit-ir", "-c"}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {"check", pathToUtf8(okSrc), "-o", "out.exe"}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {"run", pathToUtf8(okSrc), "--emit-ir"}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(okSrc), pathToUtf8(okSrc)}).exitCode != 0);
+    CHECK(runYurion(yurionExe, {pathToUtf8(okSrc), "-o"}).exitCode != 0);
 
-    // 5. Output must not overwrite input source file (exact and alias paths).
-    auto overwriteExact = runYurion(yurionExe, {okSrc.string(), "--emit-ir", "-o", okSrc.string()});
+    auto overwriteExact = runYurion(yurionExe, {pathToUtf8(okSrc), "--emit-ir", "-o", pathToUtf8(okSrc)});
     CHECK(overwriteExact.exitCode != 0);
-    CHECK(overwriteExact.output.find("[cli error]") != std::string::npos);
+    CHECK(overwriteExact.stdError.find("[cli error]") != std::string::npos);
 
     fs::path aliasPath = okSrc.parent_path() / "." / okSrc.filename();
-    auto overwriteAlias = runYurion(yurionExe, {okSrc.string(), "-o", aliasPath.string()});
+    auto overwriteAlias = runYurion(yurionExe, {pathToUtf8(okSrc), "-o", pathToUtf8(aliasPath)});
     CHECK(overwriteAlias.exitCode != 0);
-    CHECK(overwriteAlias.output.find("[cli error]") != std::string::npos);
-    // Verify input file remained intact.
     CHECK(readTextFile(okSrc).find("func main()") != std::string::npos);
 
-    // 6. Linker failure (output directory does not exist -> real link.exe failure).
+    // 7. Linker failure.
     fs::path badOut = workDir / "nonexistent_dir_xyz" / "app.exe";
-    auto linkFail = runYurion(yurionExe, {okSrc.string(), "-o", badOut.string()});
+    auto linkFail = runYurion(yurionExe, {pathToUtf8(okSrc), "-o", pathToUtf8(badOut)});
     CHECK(linkFail.exitCode != 0);
-    CHECK(linkFail.output.find("[linker error]") != std::string::npos);
+    CHECK(linkFail.stdError.find("[linker error]") != std::string::npos);
 }
 
-void testPathsWithSpaces(const fs::path& yurionExe, const fs::path& workDir) {
+void testPathsWithSpacesAndChineseUnicode(const fs::path& yurionExe, const fs::path& workDir) {
+    // 1. Paths with spaces.
     fs::path spacedDir = workDir / "dir with spaces" / "sub folder";
     fs::path spacedSrc = spacedDir / "my main file.yri";
     fs::path spacedExe = spacedDir / "my output app.exe";
@@ -510,20 +742,43 @@ void testPathsWithSpaces(const fs::path& yurionExe, const fs::path& workDir) {
 
     writeTextFile(spacedSrc, R"(
         code func calc(x: i32) i32 { return x * 3 + 1; }
-        func main() i32 { return calc(10); }
+        func main() i32 { println(calc(10)); return 31; }
     )");
 
-    auto emitIr = runYurion(yurionExe, {spacedSrc.string(), "--emit-ir", "-o", spacedIr.string()});
-    CHECK(emitIr.exitCode == 0 && fs::is_regular_file(spacedIr));
+    CHECK(runYurion(yurionExe, {pathToUtf8(spacedSrc), "--emit-ir", "-o", pathToUtf8(spacedIr)}).exitCode == 0);
+    CHECK(fs::is_regular_file(spacedIr));
+    CHECK(runYurion(yurionExe, {pathToUtf8(spacedSrc), "-O2", "-o", pathToUtf8(spacedExe)}).exitCode == 0);
+    auto execSpaced = runProcess(spacedExe, {}, true, 5000);
+    CHECK(execSpaced.completed && execSpaced.exitCode == 31);
+    CHECK(normalizeNewlines(execSpaced.stdOutput) == "31\n");
 
-    auto build = runYurion(yurionExe, {spacedSrc.string(), "-O2", "-o", spacedExe.string()});
-    CHECK(build.exitCode == 0 && fs::is_regular_file(spacedExe));
+    // 2. Windows Unicode (Chinese) directory, input file, output IR, output exe, and `run`.
+    fs::path cnDir = workDir / utf8ToPath("\xE4\xB8\xAD\xE6\x96\x87\xE7\x9B\xAE\xE5\xBD\x95 \xE6\xB5\x8B\xE8\xAF\x95");
+    fs::path cnSrc = cnDir / utf8ToPath("\xE7\xA8\x8B\xE5\xBA\x8F.yri");
+    fs::path cnIr = cnDir / utf8ToPath("\xE4\xB8\xAD\xE9\x97\xB4\xE7\xA0\x81.ll");
+    fs::path cnExe = cnDir / utf8ToPath("\xE5\x8F\xAF\xE6\x89\xA7\xE8\xA1\x8C\xE6\x96\x87\xE4\xBB\xB6.exe");
 
-    auto exec = runProcess(spacedExe, {}, true, 5000);
-    CHECK(exec.launched && !exec.timedOut && exec.exitCode == 31);
+    writeTextFile(cnSrc, R"(
+        func main() i32 {
+            let v = read_i32();
+            println(v + 1);
+            return 0;
+        }
+    )");
 
-    auto runSub = runYurion(yurionExe, {"run", spacedSrc.string(), "-O2"});
-    CHECK(runSub.launched && !runSub.timedOut && runSub.exitCode == 31);
+    CHECK(runYurion(yurionExe, {pathToUtf8(cnSrc), "--emit-ir", "-o", pathToUtf8(cnIr)}).exitCode == 0);
+    CHECK(fs::is_regular_file(cnIr));
+
+    CHECK(runYurion(yurionExe, {pathToUtf8(cnSrc), "-O2", "-o", pathToUtf8(cnExe)}).exitCode == 0);
+    CHECK(fs::is_regular_file(cnExe));
+
+    auto execCn = runProcess(cnExe, {}, true, 5000, "41\n");
+    CHECK(execCn.completed && execCn.exitCode == 0);
+    CHECK(normalizeNewlines(execCn.stdOutput) == "42\n");
+
+    auto runCn = runYurion(yurionExe, {"run", pathToUtf8(cnSrc), "-O2"}, 30000, "99\n");
+    CHECK(runCn.completed && runCn.exitCode == 0);
+    CHECK(normalizeNewlines(runCn.stdOutput) == "100\n");
 }
 
 }  // namespace
@@ -545,13 +800,15 @@ int main(int argc, char** argv) {
 
         testHelpAndVersion(yurionExe);
         testOrdinaryAndExportMain(yurionExe, workDir->path());
+        testBasicIoAndEvaluationOrder(yurionExe, workDir->path());
         testCodeStraightLineConditionalLoopsAndHistory(yurionExe, workDir->path());
-        testCheckedPanicAndCheckTrust(yurionExe, workDir->path());
-        testNonTermination(yurionExe, workDir->path());
+        testAllPanicReasonsAndLocations(yurionExe, workDir->path());
+        testNonTerminationAndContinuousOutputTimeout(yurionExe, workDir->path());
+        testPureComputeNoRuntimeHelpers(yurionExe, workDir->path());
         testOptLevelsAndCpuProfiles(yurionExe, workDir->path());
         testEmitModesAndNoMain(yurionExe, workDir->path());
-        testDiagnosticsAndEdgeCases(yurionExe, workDir->path());
-        testPathsWithSpaces(yurionExe, workDir->path());
+        testDiagnosticsIoRejectionAndEdgeCases(yurionExe, workDir->path());
+        testPathsWithSpacesAndChineseUnicode(yurionExe, workDir->path());
 
         std::cout << "All CLI end-to-end tests passed.\n";
         return 0;

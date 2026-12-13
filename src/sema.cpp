@@ -202,8 +202,10 @@ private:
                 paramTypes.push_back(pType);
             }
 
-            if (fn.name == "clamp") {
-                addError("cannot redefine built-in function 'clamp'", fn.offset);
+            if (fn.name == "clamp" || fn.name == "print" ||
+                fn.name == "println" || fn.name == "read_i32") {
+                addError("cannot redefine built-in function '" + std::string(fn.name) + "'",
+                         fn.offset);
                 continue;
             }
 
@@ -1140,9 +1142,79 @@ private:
         return recordExpr(call, ExprType{hasErr ? Type::Error : Type::I32, outKind});
     }
 
+    ExprType analyzeBuiltinIo(const CallExpr& call) {
+        const bool isRead = (call.callee == "read_i32");
+        const bool isPrintln = (call.callee == "println");
+
+        if (inCodeContext()) {
+            addError("cannot call built-in IO function '" + std::string(call.callee) +
+                         "' from a 'code' context",
+                     call.offset);
+        }
+        if (inStaticProveDepth_ > 0) {
+            addError("cannot call built-in IO function '" + std::string(call.callee) +
+                         "' in a contract predicate",
+                     call.offset);
+        }
+
+        if (isRead) {
+            if (!call.args.empty()) {
+                addError("built-in 'read_i32' expects 0 arguments, got " +
+                             std::to_string(call.args.size()),
+                         call.offset);
+                for (const auto& arg : call.args) {
+                    (void)analyzeExpr(*arg);
+                }
+                return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
+            }
+            if (!inCodeContext() && inStaticProveDepth_ == 0) {
+                result_.builtinIos[&call] = BuiltinIoKind::ReadI32;
+            }
+            return recordExpr(call, ExprType{Type::I32, ValueKind::Value});
+        }
+
+        if (call.args.size() != 1) {
+            addError("built-in '" + std::string(call.callee) + "' expects 1 argument, got " +
+                         std::to_string(call.args.size()),
+                     call.offset);
+            for (const auto& arg : call.args) {
+                (void)analyzeExpr(*arg);
+            }
+            return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
+        }
+
+        const ExprType argType = analyzeExpr(*call.args[0]);
+        markMaterializedIfCode(*call.args[0], argType);
+
+        if (argType.base == Type::Error) {
+            return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
+        }
+        if (argType.base != Type::I32 && argType.base != Type::Bool) {
+            addError("built-in '" + std::string(call.callee) +
+                         "' expects 'i32' or 'bool' argument, got '" +
+                         std::string(typeName(argType.base)) + "'",
+                     call.args[0]->offset);
+            return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
+        }
+
+        if (!inCodeContext() && inStaticProveDepth_ == 0) {
+            if (argType.base == Type::I32) {
+                result_.builtinIos[&call] =
+                    isPrintln ? BuiltinIoKind::PrintlnI32 : BuiltinIoKind::PrintI32;
+            } else {
+                result_.builtinIos[&call] =
+                    isPrintln ? BuiltinIoKind::PrintlnBool : BuiltinIoKind::PrintBool;
+            }
+        }
+        return recordExpr(call, ExprType{Type::Void, ValueKind::Value});
+    }
+
     ExprType analyzeCallExpr(const CallExpr& call) {
         if (call.callee == "clamp") {
             return analyzeBuiltinClamp(call);
+        }
+        if (call.callee == "print" || call.callee == "println" || call.callee == "read_i32") {
+            return analyzeBuiltinIo(call);
         }
 
         const auto it = functionNameToIndex_.find(call.callee);

@@ -1,7 +1,9 @@
 #include "codegen.hpp"
 #include "code_demand.hpp"
+#include "diagnostics.hpp"
 
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/NoFolder.h>
@@ -17,6 +19,29 @@ namespace {
 
 using llvm::BasicBlock;
 using llvm::Value;
+
+enum class PanicKind {
+    IntegerOverflow,
+    DivisionByZero,
+    RemainderByZero,
+    InvalidShift,
+    AssertionFailed,
+    TrustCheckFailed,
+    InvalidI32Input,
+};
+
+const char* panicReasonText(PanicKind kind) {
+    switch (kind) {
+        case PanicKind::IntegerOverflow: return "integer overflow";
+        case PanicKind::DivisionByZero: return "division by zero";
+        case PanicKind::RemainderByZero: return "remainder by zero";
+        case PanicKind::InvalidShift: return "invalid shift amount";
+        case PanicKind::AssertionFailed: return "assertion failed";
+        case PanicKind::TrustCheckFailed: return "trustme check failed";
+        case PanicKind::InvalidI32Input: return "invalid i32 input";
+    }
+    return "runtime panic";
+}
 
 BinaryOp compoundOp(AssignOp op) {
     switch (op) {
@@ -81,6 +106,17 @@ class Generator {
     std::unordered_map<const Stmt*, const VerificationObligation*> assertions;
     llvm::Function* function = nullptr;
     BasicBlock* panicBlock = nullptr;
+    llvm::Function* crtIobFuncFn = nullptr;
+    llvm::Function* crtFputsFn = nullptr;
+    llvm::Function* crtFputcFn = nullptr;
+    llvm::Function* crtFgetcFn = nullptr;
+    llvm::Function* crtFflushFn = nullptr;
+    llvm::Function* crtExitFn = nullptr;
+    llvm::Function* panicHelperFn = nullptr;
+    llvm::Function* printBoolHelperFn = nullptr;
+    llvm::Function* printI32HelperFn = nullptr;
+    llvm::Function* readI32HelperFn = nullptr;
+    std::unordered_map<std::string, llvm::GlobalVariable*> stringLiterals;
 
 public:
     Generator(const SemaResult& s, const FactAnalysisResult& f, CodegenOptions opts,
@@ -157,21 +193,334 @@ private:
         ir.ClearInsertionPoint();
     }
 
-    BasicBlock* panic() {
-        if (!panicBlock) {
-            llvm::IRBuilderBase::InsertPointGuard save(ir);
-            panicBlock = block("panic");
-            ir.SetInsertPoint(panicBlock);
-            ir.CreateIntrinsic(llvm::Intrinsic::trap, {});
-            ir.CreateUnreachable();
-        }
-        return panicBlock;
+    llvm::PointerType* ptrTy() { return llvm::PointerType::getUnqual(module.getContext()); }
+
+    llvm::Value* stringLiteralPtr(const std::string& text, const char* namePrefix = "__yurion.str") {
+        auto it = stringLiterals.find(text);
+        if (it != stringLiterals.end()) return it->second;
+        auto* init = llvm::ConstantDataArray::getString(module.getContext(), text, true);
+        auto* gv = new llvm::GlobalVariable(
+            module, init->getType(), true, llvm::GlobalValue::PrivateLinkage, init, namePrefix);
+        gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        gv->setAlignment(llvm::Align(1));
+        stringLiterals.emplace(text, gv);
+        return gv;
     }
 
-    void guard(Value* valid) {
+    llvm::Value* panicMessagePtr(PanicKind kind, std::size_t offset) {
+        std::string msg = "panic: ";
+        msg += panicReasonText(kind);
+        msg += " at ";
+        msg += formatLocationString(options.sourceName, options.sourceText, offset);
+        msg += '\n';
+        return stringLiteralPtr(msg, "__yurion.panic.msg");
+    }
+
+    llvm::Function* crtIobFunc() {
+        if (!crtIobFuncFn) {
+            auto* sig = llvm::FunctionType::get(ptrTy(), {ir.getInt32Ty()}, false);
+            crtIobFuncFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "__acrt_iob_func", module);
+        }
+        return crtIobFuncFn;
+    }
+
+    llvm::Function* crtFputs() {
+        if (!crtFputsFn) {
+            auto* sig = llvm::FunctionType::get(ir.getInt32Ty(), {ptrTy(), ptrTy()}, false);
+            crtFputsFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "fputs", module);
+        }
+        return crtFputsFn;
+    }
+
+    llvm::Function* crtFputc() {
+        if (!crtFputcFn) {
+            auto* sig = llvm::FunctionType::get(ir.getInt32Ty(), {ir.getInt32Ty(), ptrTy()}, false);
+            crtFputcFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "fputc", module);
+        }
+        return crtFputcFn;
+    }
+
+    llvm::Function* crtFgetc() {
+        if (!crtFgetcFn) {
+            auto* sig = llvm::FunctionType::get(ir.getInt32Ty(), {ptrTy()}, false);
+            crtFgetcFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "fgetc", module);
+        }
+        return crtFgetcFn;
+    }
+
+    llvm::Function* crtFflush() {
+        if (!crtFflushFn) {
+            auto* sig = llvm::FunctionType::get(ir.getInt32Ty(), {ptrTy()}, false);
+            crtFflushFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "fflush", module);
+        }
+        return crtFflushFn;
+    }
+
+    llvm::Function* crtExit() {
+        if (!crtExitFn) {
+            auto* sig = llvm::FunctionType::get(ir.getVoidTy(), {ir.getInt32Ty()}, false);
+            crtExitFn = llvm::Function::Create(
+                sig, llvm::Function::ExternalLinkage, "_exit", module);
+            crtExitFn->addFnAttr(llvm::Attribute::NoReturn);
+        }
+        return crtExitFn;
+    }
+
+    llvm::Function* panicHelper() {
+        if (panicHelperFn) return panicHelperFn;
+        auto* sig = llvm::FunctionType::get(ir.getVoidTy(), {ptrTy()}, false);
+        panicHelperFn = llvm::Function::Create(
+            sig, llvm::Function::InternalLinkage, "__yurion.panic", module);
+        panicHelperFn->addFnAttr(llvm::Attribute::NoReturn);
+        panicHelperFn->addFnAttr(llvm::Attribute::Cold);
+
+        llvm::IRBuilderBase::InsertPointGuard save(ir);
+        auto* entry = BasicBlock::Create(module.getContext(), "entry", panicHelperFn);
+        ir.SetInsertPoint(entry);
+        // Flush stdout before writing stderr and calling _exit(101) so prior
+        // buffered output is never lost.
+        auto* stdoutStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(1)});
+        ir.CreateCall(crtFflush(), {stdoutStream});
+        auto* stderrStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(2)});
+        ir.CreateCall(crtFputs(), {panicHelperFn->getArg(0), stderrStream});
+        ir.CreateCall(crtFflush(), {stderrStream});
+        ir.CreateCall(crtExit(), {ir.getInt32(101)});
+        ir.CreateUnreachable();
+        return panicHelperFn;
+    }
+
+    llvm::Function* printBoolHelper() {
+        if (printBoolHelperFn) return printBoolHelperFn;
+        auto* sig = llvm::FunctionType::get(ir.getVoidTy(), {ir.getInt1Ty(), ir.getInt1Ty()}, false);
+        printBoolHelperFn = llvm::Function::Create(
+            sig, llvm::Function::InternalLinkage, "__yurion.print.bool", module);
+
+        llvm::IRBuilderBase::InsertPointGuard save(ir);
+        auto* entry = BasicBlock::Create(module.getContext(), "entry", printBoolHelperFn);
+        auto* emitNl = BasicBlock::Create(module.getContext(), "newline", printBoolHelperFn);
+        auto* done = BasicBlock::Create(module.getContext(), "done", printBoolHelperFn);
+
+        ir.SetInsertPoint(entry);
+        auto* stdoutStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(1)});
+        auto* trueStr = stringLiteralPtr("true", "__yurion.str.true");
+        auto* falseStr = stringLiteralPtr("false", "__yurion.str.false");
+        auto* chosen = ir.CreateSelect(printBoolHelperFn->getArg(0), trueStr, falseStr);
+        ir.CreateCall(crtFputs(), {chosen, stdoutStream});
+        ir.CreateCondBr(printBoolHelperFn->getArg(1), emitNl, done);
+
+        ir.SetInsertPoint(emitNl);
+        ir.CreateCall(crtFputc(), {ir.getInt32('\n'), stdoutStream});
+        ir.CreateBr(done);
+
+        ir.SetInsertPoint(done);
+        ir.CreateRetVoid();
+        return printBoolHelperFn;
+    }
+
+    llvm::Function* printI32Helper() {
+        if (printI32HelperFn) return printI32HelperFn;
+        auto* sig = llvm::FunctionType::get(ir.getVoidTy(), {ir.getInt32Ty(), ir.getInt1Ty()}, false);
+        printI32HelperFn = llvm::Function::Create(
+            sig, llvm::Function::InternalLinkage, "__yurion.print.i32", module);
+
+        llvm::IRBuilderBase::InsertPointGuard save(ir);
+        auto& ctx = module.getContext();
+        auto* entry = BasicBlock::Create(ctx, "entry", printI32HelperFn);
+        auto* loop = BasicBlock::Create(ctx, "digits", printI32HelperFn);
+        auto* negSign = BasicBlock::Create(ctx, "sign", printI32HelperFn);
+        auto* writeOut = BasicBlock::Create(ctx, "write", printI32HelperFn);
+        auto* emitNl = BasicBlock::Create(ctx, "newline", printI32HelperFn);
+        auto* done = BasicBlock::Create(ctx, "done", printI32HelperFn);
+
+        auto* bufTy = llvm::ArrayType::get(ir.getInt8Ty(), 16);
+        ir.SetInsertPoint(entry);
+        auto* buf = ir.CreateAlloca(bufTy, nullptr, "buf");
+        // Write NUL terminator at buf[15].
+        auto* nulPtr = ir.CreateInBoundsGEP(bufTy, buf, {ir.getInt32(0), ir.getInt32(15)});
+        ir.CreateStore(ir.getInt8(0), nulPtr);
+
+        auto* val32 = printI32HelperFn->getArg(0);
+        auto* isNeg = ir.CreateICmpSLT(val32, ir.getInt32(0));
+        auto* val64 = ir.CreateSExt(val32, ir.getInt64Ty());
+        auto* magInit = ir.CreateSelect(isNeg, ir.CreateSub(ir.getInt64(0), val64), val64);
+        ir.CreateBr(loop);
+
+        ir.SetInsertPoint(loop);
+        auto* posPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "pos");
+        auto* magPhi = ir.CreatePHI(ir.getInt64Ty(), 2, "mag");
+        posPhi->addIncoming(ir.getInt32(15), entry);
+        magPhi->addIncoming(magInit, entry);
+        auto* nextPos = ir.CreateSub(posPhi, ir.getInt32(1));
+        auto* rem = ir.CreateURem(magPhi, ir.getInt64(10));
+        auto* quot = ir.CreateUDiv(magPhi, ir.getInt64(10));
+        auto* ch = ir.CreateAdd(ir.CreateTrunc(rem, ir.getInt8Ty()), ir.getInt8('0'));
+        auto* dst = ir.CreateInBoundsGEP(bufTy, buf, {ir.getInt32(0), nextPos});
+        ir.CreateStore(ch, dst);
+        posPhi->addIncoming(nextPos, loop);
+        magPhi->addIncoming(quot, loop);
+        auto* more = ir.CreateICmpNE(quot, ir.getInt64(0));
+        ir.CreateCondBr(more, loop, negSign);
+
+        ir.SetInsertPoint(negSign);
+        auto* signPos = ir.CreateSub(nextPos, ir.getInt32(1));
+        auto* signDst = ir.CreateInBoundsGEP(bufTy, buf, {ir.getInt32(0), signPos});
+        auto* startPos = ir.CreateSelect(isNeg, signPos, nextPos);
+        auto* writeSign = BasicBlock::Create(ctx, "write.sign", printI32HelperFn);
+        ir.CreateCondBr(isNeg, writeSign, writeOut);
+
+        ir.SetInsertPoint(writeSign);
+        ir.CreateStore(ir.getInt8('-'), signDst);
+        ir.CreateBr(writeOut);
+
+        ir.SetInsertPoint(writeOut);
+        auto* startPtr = ir.CreateInBoundsGEP(bufTy, buf, {ir.getInt32(0), startPos});
+        auto* stdoutStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(1)});
+        ir.CreateCall(crtFputs(), {startPtr, stdoutStream});
+        ir.CreateCondBr(printI32HelperFn->getArg(1), emitNl, done);
+
+        ir.SetInsertPoint(emitNl);
+        ir.CreateCall(crtFputc(), {ir.getInt32('\n'), stdoutStream});
+        ir.CreateBr(done);
+
+        ir.SetInsertPoint(done);
+        ir.CreateRetVoid();
+        return printI32HelperFn;
+    }
+
+    Value* isAsciiWhitespace(Value* ch) {
+        auto* isSpace = ir.CreateICmpEQ(ch, ir.getInt32(' '));
+        auto* isTab = ir.CreateICmpEQ(ch, ir.getInt32('\t'));
+        auto* isLf = ir.CreateICmpEQ(ch, ir.getInt32('\n'));
+        auto* isCr = ir.CreateICmpEQ(ch, ir.getInt32('\r'));
+        auto* isVt = ir.CreateICmpEQ(ch, ir.getInt32('\v'));
+        auto* isFf = ir.CreateICmpEQ(ch, ir.getInt32('\f'));
+        return ir.CreateOr(ir.CreateOr(ir.CreateOr(isSpace, isTab), ir.CreateOr(isLf, isCr)),
+                           ir.CreateOr(isVt, isFf));
+    }
+
+    llvm::Function* readI32Helper() {
+        if (readI32HelperFn) return readI32HelperFn;
+        auto* sig = llvm::FunctionType::get(ir.getInt32Ty(), {ptrTy()}, false);
+        readI32HelperFn = llvm::Function::Create(
+            sig, llvm::Function::InternalLinkage, "__yurion.read.i32", module);
+
+        llvm::IRBuilderBase::InsertPointGuard save(ir);
+        auto& ctx = module.getContext();
+        auto* entry = BasicBlock::Create(ctx, "entry", readI32HelperFn);
+        auto* skipWs = BasicBlock::Create(ctx, "skip.ws", readI32HelperFn);
+        auto* checkSign = BasicBlock::Create(ctx, "check.sign", readI32HelperFn);
+        auto* afterSign = BasicBlock::Create(ctx, "after.sign", readI32HelperFn);
+        auto* firstDigit = BasicBlock::Create(ctx, "first.digit", readI32HelperFn);
+        auto* digitLoop = BasicBlock::Create(ctx, "digit.loop", readI32HelperFn);
+        auto* digitStep = BasicBlock::Create(ctx, "digit.step", readI32HelperFn);
+        auto* checkEnd = BasicBlock::Create(ctx, "check.end", readI32HelperFn);
+        auto* finish = BasicBlock::Create(ctx, "finish", readI32HelperFn);
+        auto* fail = BasicBlock::Create(ctx, "fail", readI32HelperFn);
+
+        // Flush stdout before reading stdin so interactive prompts are visible.
+        ir.SetInsertPoint(entry);
+        auto* stdoutStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(1)});
+        ir.CreateCall(crtFflush(), {stdoutStream});
+        auto* stdinStream = ir.CreateCall(crtIobFunc(), {ir.getInt32(0)});
+        ir.CreateBr(skipWs);
+
+        ir.SetInsertPoint(skipWs);
+        auto* wsCh = ir.CreateCall(crtFgetc(), {stdinStream});
+        ir.CreateCondBr(isAsciiWhitespace(wsCh), skipWs, checkSign);
+
+        ir.SetInsertPoint(checkSign);
+        auto* isEofFirst = ir.CreateICmpEQ(wsCh, ir.getInt32(-1));
+        auto* notEofFirst = BasicBlock::Create(ctx, "not.eof", readI32HelperFn);
+        ir.CreateCondBr(isEofFirst, fail, notEofFirst);
+
+        ir.SetInsertPoint(notEofFirst);
+        auto* isMinus = ir.CreateICmpEQ(wsCh, ir.getInt32('-'));
+        auto* isPlus = ir.CreateICmpEQ(wsCh, ir.getInt32('+'));
+        auto* hasSign = ir.CreateOr(isMinus, isPlus);
+        ir.CreateCondBr(hasSign, afterSign, firstDigit);
+
+        ir.SetInsertPoint(afterSign);
+        auto* postSignCh = ir.CreateCall(crtFgetc(), {stdinStream});
+        ir.CreateBr(firstDigit);
+
+        ir.SetInsertPoint(firstDigit);
+        auto* firstCh = ir.CreatePHI(ir.getInt32Ty(), 2, "first.ch");
+        firstCh->addIncoming(wsCh, notEofFirst);
+        firstCh->addIncoming(postSignCh, afterSign);
+        auto* negFlag = ir.CreatePHI(ir.getInt1Ty(), 2, "is.neg");
+        negFlag->addIncoming(ir.getInt1(false), notEofFirst);
+        negFlag->addIncoming(isMinus, afterSign);
+
+        auto* firstDiff = ir.CreateSub(firstCh, ir.getInt32('0'));
+        auto* firstIsDigit = ir.CreateICmpULT(firstDiff, ir.getInt32(10));
+        auto* limit = ir.CreateSelect(negFlag, ir.getInt64(2147483648ULL), ir.getInt64(2147483647ULL));
+        auto* initAcc = ir.CreateZExt(firstDiff, ir.getInt64Ty());
+        ir.CreateCondBr(firstIsDigit, digitLoop, fail);
+
+        ir.SetInsertPoint(digitLoop);
+        auto* accPhi = ir.CreatePHI(ir.getInt64Ty(), 2, "acc");
+        accPhi->addIncoming(initAcc, firstDigit);
+        auto* nextCh = ir.CreateCall(crtFgetc(), {stdinStream});
+        auto* diff = ir.CreateSub(nextCh, ir.getInt32('0'));
+        auto* isDigit = ir.CreateICmpULT(diff, ir.getInt32(10));
+        ir.CreateCondBr(isDigit, digitStep, checkEnd);
+
+        ir.SetInsertPoint(digitStep);
+        // acc <= 2147483648, so acc * 10 + 9 <= 21474836489 << INT64_MAX (no i64 overflow).
+        auto* nextAcc = ir.CreateAdd(ir.CreateMul(accPhi, ir.getInt64(10)),
+                                     ir.CreateZExt(diff, ir.getInt64Ty()));
+        auto* inRange = ir.CreateICmpULE(nextAcc, limit);
+        accPhi->addIncoming(nextAcc, digitStep);
+        ir.CreateCondBr(inRange, digitLoop, fail);
+
+        ir.SetInsertPoint(checkEnd);
+        auto* endOk = ir.CreateOr(ir.CreateICmpEQ(nextCh, ir.getInt32(-1)),
+                                  isAsciiWhitespace(nextCh));
+        ir.CreateCondBr(endOk, finish, fail);
+
+        ir.SetInsertPoint(finish);
+        auto* signed64 = ir.CreateSelect(negFlag, ir.CreateSub(ir.getInt64(0), accPhi), accPhi);
+        ir.CreateRet(ir.CreateTrunc(signed64, ir.getInt32Ty()));
+
+        ir.SetInsertPoint(fail);
+        if (options.panicMode == PanicMode::Trap) {
+            ir.CreateIntrinsic(llvm::Intrinsic::trap, {});
+            ir.CreateUnreachable();
+        } else {
+            ir.CreateCall(panicHelper(), {readI32HelperFn->getArg(0)});
+            ir.CreateUnreachable();
+        }
+        return readI32HelperFn;
+    }
+
+    BasicBlock* panic(PanicKind kind, std::size_t offset) {
+        if (options.panicMode == PanicMode::Trap) {
+            if (!panicBlock) {
+                llvm::IRBuilderBase::InsertPointGuard save(ir);
+                panicBlock = block("panic");
+                ir.SetInsertPoint(panicBlock);
+                ir.CreateIntrinsic(llvm::Intrinsic::trap, {});
+                ir.CreateUnreachable();
+            }
+            return panicBlock;
+        }
+        llvm::IRBuilderBase::InsertPointGuard save(ir);
+        auto* cold = block("panic");
+        ir.SetInsertPoint(cold);
+        ir.CreateCall(panicHelper(), {panicMessagePtr(kind, offset)});
+        ir.CreateUnreachable();
+        return cold;
+    }
+
+    void guard(Value* valid, PanicKind kind, std::size_t offset) {
         if (!live()) return;
         auto* next = block("checked");
-        ir.CreateCondBr(valid, next, panic());
+        ir.CreateCondBr(valid, next, panic(kind, offset));
         ir.SetInsertPoint(next);
     }
 
@@ -284,6 +633,9 @@ private:
     void contract(const ContractStmt& stmt) {
         if (stmt.kind == ContractStmtKind::Prove) return;
         if (stmt.kind == ContractStmtKind::Trustme && !options.checkTrust) return;
+        const PanicKind kind = (stmt.kind == ContractStmtKind::Trustme)
+                                   ? PanicKind::TrustCheckFailed
+                                   : PanicKind::AssertionFailed;
         if (!ordinary && stmt.kind == ContractStmtKind::Assert) {
             auto it = assertions.find(&stmt);
             if (it != assertions.end() && it->second->predicate == stmt.predicate.get()) {
@@ -291,13 +643,13 @@ private:
                 if (ob.status == ObligationStatus::Proven && simpleProof(ob.dependencyOrigins))
                     return;
                 if (ob.status == ObligationStatus::AlwaysFails) {
-                    jump(panic());
+                    jump(panic(kind, stmt.offset));
                     return;
                 }
             }
         }
         // Evaluate from the current bindings, never the refined post-contract state.
-        guard(expression(*stmt.predicate, true));
+        guard(expression(*stmt.predicate, true), kind, stmt.offset);
     }
 
     void statement(const Stmt& stmt) {
@@ -312,12 +664,12 @@ private:
             const auto id = sema.assignTargets.at(assignment);
             auto* value = expression(*assignment->value);
             if (live() && assignment->op != AssignOp::Assign)
-                value = binary(compoundOp(assignment->op), read(id), value, safety(stmt));
+                value = binary(compoundOp(assignment->op), read(id), value, safety(stmt), stmt.offset);
             if (live()) ir.CreateStore(value, bindings[id]);
         } else if (auto* step = dynamic_cast<const IncDecStmt*>(&stmt)) {
             const auto id = sema.incDecTargets.at(step);
             auto op = step->op == IncDecOp::PostInc ? BinaryOp::Add : BinaryOp::Sub;
-            auto* value = checked(op, read(id), ir.getInt32(1), safety(stmt));
+            auto* value = checked(op, read(id), ir.getInt32(1), safety(stmt), stmt.offset);
             if (live()) ir.CreateStore(value, bindings[id]);
         } else if (auto* ret = dynamic_cast<const ReturnStmt*>(&stmt)) {
             if (ret->value) {
@@ -366,9 +718,9 @@ private:
         }
     }
 
-    Value* checked(BinaryOp op, Value* a, Value* b, SafetyResult proof) {
+    Value* checked(BinaryOp op, Value* a, Value* b, SafetyResult proof, std::size_t offset) {
         if (proof == SafetyResult::ProvenFailure) {
-            jump(panic());
+            jump(panic(PanicKind::IntegerOverflow, offset));
             return nullptr;
         }
         if (proof == SafetyResult::ProvenSafe) {
@@ -380,16 +732,17 @@ private:
                       : op == BinaryOp::Sub ? llvm::Intrinsic::ssub_with_overflow
                                             : llvm::Intrinsic::smul_with_overflow;
         auto* pair = ir.CreateIntrinsic(id, {ir.getInt32Ty()}, {a, b});
-        guard(ir.CreateNot(ir.CreateExtractValue(pair, 1)));
+        guard(ir.CreateNot(ir.CreateExtractValue(pair, 1)), PanicKind::IntegerOverflow, offset);
         return ir.CreateExtractValue(pair, 0);
     }
 
-    Value* divide(Value* a, Value* b, bool remainder) {
-        guard(ir.CreateICmpNE(b, ir.getInt32(0)));
+    Value* divide(Value* a, Value* b, bool remainder, std::size_t offset) {
+        guard(ir.CreateICmpNE(b, ir.getInt32(0)),
+              remainder ? PanicKind::RemainderByZero : PanicKind::DivisionByZero, offset);
         auto* exceptional = ir.CreateAnd(ir.CreateICmpEQ(a, ir.getInt32(0x80000000u)),
                                          ir.CreateICmpEQ(b, ir.getInt32(0xffffffffu)));
         if (!remainder) {
-            guard(ir.CreateNot(exceptional));
+            guard(ir.CreateNot(exceptional), PanicKind::IntegerOverflow, offset);
             return ir.CreateSDiv(a, b);
         }
         // INT_MIN % 1 is zero and never executes the undefined srem INT_MIN, -1.
@@ -397,19 +750,19 @@ private:
         return ir.CreateSRem(a, divisor);
     }
 
-    Value* binary(BinaryOp op, Value* a, Value* b, SafetyResult proof) {
+    Value* binary(BinaryOp op, Value* a, Value* b, SafetyResult proof, std::size_t offset) {
         switch (op) {
             case BinaryOp::Add:
             case BinaryOp::Sub:
-            case BinaryOp::Mul: return checked(op, a, b, proof);
+            case BinaryOp::Mul: return checked(op, a, b, proof, offset);
             case BinaryOp::Div:
-            case BinaryOp::Mod: return divide(a, b, op == BinaryOp::Mod);
+            case BinaryOp::Mod: return divide(a, b, op == BinaryOp::Mod, offset);
             case BinaryOp::BitAnd: return ir.CreateAnd(a, b);
             case BinaryOp::BitOr: return ir.CreateOr(a, b);
             case BinaryOp::BitXor: return ir.CreateXor(a, b);
             case BinaryOp::Shl:
             case BinaryOp::Shr:
-                guard(ir.CreateICmpULT(b, ir.getInt32(32)));
+                guard(ir.CreateICmpULT(b, ir.getInt32(32)), PanicKind::InvalidShift, offset);
                 return op == BinaryOp::Shl ? ir.CreateShl(a, b) : ir.CreateAShr(a, b);
             case BinaryOp::Lt: return ir.CreateICmpSLT(a, b);
             case BinaryOp::Le: return ir.CreateICmpSLE(a, b);
@@ -445,7 +798,7 @@ private:
             case BinaryOp::Gt:
             case BinaryOp::Ge:
             case BinaryOp::Eq:
-            case BinaryOp::Ne: return binary(op, a, b, SafetyResult::Unknown);
+            case BinaryOp::Ne: return binary(op, a, b, SafetyResult::Unknown, offset);
             default: throw CodegenDiagnostic{"unsupported mathematical operator", offset};
         }
     }
@@ -473,7 +826,7 @@ private:
         auto* right = expression(*expr.operands[i + 1], exact);
         if (!live()) return nullptr;
         auto* test = exact ? math(expr.ops[i], left, right, expr.offset)
-                           : binary(expr.ops[i], left, right, SafetyResult::Unknown);
+                           : binary(expr.ops[i], left, right, SafetyResult::Unknown, expr.offset);
         if (i + 1 == expr.ops.size()) return test;
         return shortCircuit(test, false, [&] { return chain(expr, exact, right, i + 1); });
     }
@@ -702,7 +1055,7 @@ private:
                     auto* old = input(0);
                     if (!live()) return nullptr;
                     return checked(step->op == IncDecOp::PostInc ? BinaryOp::Add : BinaryOp::Sub,
-                                   old, ir.getInt32(1), dynamic);
+                                   old, ir.getInt32(1), dynamic, step->offset);
                 }
                 const auto& u = static_cast<const UnaryExpr&>(*n.expr);
                 if (u.op == UnaryOp::Minus)
@@ -711,7 +1064,8 @@ private:
                 auto* x = input(0);
                 if (!live()) return nullptr;
                 if (u.op == UnaryOp::Plus) return x;
-                if (u.op == UnaryOp::Minus) return checked(BinaryOp::Sub, ir.getInt32(0), x, dynamic);
+                if (u.op == UnaryOp::Minus)
+                    return checked(BinaryOp::Sub, ir.getInt32(0), x, dynamic, u.offset);
                 return ir.CreateNot(x);
             }
             case K::Binary:
@@ -719,10 +1073,11 @@ private:
                 auto op = n.comparison ? *n.comparison :
                     n.stmt ? compoundOp(static_cast<const AssignStmt*>(n.stmt)->op)
                            : static_cast<const BinaryExpr*>(n.expr)->op;
+                const std::size_t off = n.stmt ? n.stmt->offset : (n.expr ? n.expr->offset : 0);
                 auto* left = input(0);
                 auto* right = input(1);
                 if (!live()) return nullptr;
-                return binary(op, left, right, dynamic);
+                return binary(op, left, right, dynamic, off);
             }
             case K::LogicalAnd:
             case K::LogicalOr:
@@ -903,13 +1258,17 @@ private:
             switch (step.kind) {
                 case StepKind::Check: {
                     const auto& ob = graph.obligations.at(step.index);
+                    const std::size_t off = ob.statement ? ob.statement->offset : ob.predicate->offset;
+                    const PanicKind kind = (ob.kind == ObligationKind::TrustmeCheck)
+                                               ? PanicKind::TrustCheckFailed
+                                               : PanicKind::AssertionFailed;
                     account(ob.predicate->offset);
                     auto* saved = predicateOwner;
                     predicateOwner = &frame;
                     // Exact predicate arithmetic; names request checked versions.
                     auto* valid = expression(*ob.predicate, true);
                     predicateOwner = saved;
-                    guard(valid);
+                    guard(valid, kind, off);
                     break;
                 }
                 case StepKind::Return: {
@@ -1019,7 +1378,7 @@ private:
             if (u->op == UnaryOp::Plus) return value;
             if (u->op == UnaryOp::Minus) {
                 if (exact) return ir.CreateNeg(extend(value, width(value) + 1, expr.offset));
-                return checked(BinaryOp::Sub, ir.getInt32(0), value, safety(expr));
+                return checked(BinaryOp::Sub, ir.getInt32(0), value, safety(expr), expr.offset);
             }
             if (exact && u->op == UnaryOp::BitNot)
                 throw CodegenDiagnostic{"unsupported mathematical operator", expr.offset};
@@ -1033,7 +1392,8 @@ private:
                                     [&] { return expression(*bin->right, exact); });
             auto* b = expression(*bin->right, exact);
             if (!live()) return nullptr;
-            return exact ? math(bin->op, a, b, expr.offset) : binary(bin->op, a, b, safety(expr));
+            return exact ? math(bin->op, a, b, expr.offset)
+                         : binary(bin->op, a, b, safety(expr), expr.offset);
         }
         if (auto* cmp = dynamic_cast<const ChainedComparisonExpr*>(&expr)) {
             auto* a = expression(*cmp->operands.front(), exact);
@@ -1049,6 +1409,33 @@ private:
                 auto* x = expression(*call->args.front(), exact);
                 return live() ? interval(static_cast<const RangeExpr&>(*call->args[1]), x,
                                          exact, true) : nullptr;
+            }
+            if (const auto ioIt = sema.builtinIos.find(call); ioIt != sema.builtinIos.end()) {
+                if (exact) throw CodegenDiagnostic{"unsupported IO call in contract", expr.offset};
+                switch (ioIt->second) {
+                    case BuiltinIoKind::PrintI32:
+                    case BuiltinIoKind::PrintlnI32: {
+                        auto* v = expression(*call->args.front());
+                        if (!live()) return nullptr;
+                        return ir.CreateCall(
+                            printI32Helper(),
+                            {v, ir.getInt1(ioIt->second == BuiltinIoKind::PrintlnI32)});
+                    }
+                    case BuiltinIoKind::PrintBool:
+                    case BuiltinIoKind::PrintlnBool: {
+                        auto* v = expression(*call->args.front());
+                        if (!live()) return nullptr;
+                        return ir.CreateCall(
+                            printBoolHelper(),
+                            {v, ir.getInt1(ioIt->second == BuiltinIoKind::PrintlnBool)});
+                    }
+                    case BuiltinIoKind::ReadI32: {
+                        Value* msg = (options.panicMode == PanicMode::Report)
+                                         ? panicMessagePtr(PanicKind::InvalidI32Input, call->offset)
+                                         : llvm::ConstantPointerNull::get(ptrTy());
+                        return ir.CreateCall(readI32Helper(), {msg});
+                    }
+                }
             }
             if (exact) throw CodegenDiagnostic{"unsupported contract call", expr.offset};
             std::vector<Value*> args;
@@ -1066,7 +1453,7 @@ private:
 
 CodegenResult generateIR(const ParseResult& parsed, const SemaResult& sema,
                          const FactAnalysisResult& facts, llvm::LLVMContext& context,
-                         CodegenOptions options) {
+                         CodegenOptions options, const CodeDemandResult* precomputedDemand) {
     CodegenResult result;
     try {
         if (!parsed.ok()) throw CodegenDiagnostic{parsed.error->message, parsed.error->offset};
@@ -1076,7 +1463,16 @@ CodegenResult generateIR(const ParseResult& parsed, const SemaResult& sema,
             if (diag.kind == FactDiagnosticKind::Error)
                 throw CodegenDiagnostic{diag.message, diag.offset};
         }
-        auto demand = analyzeCodeDemand(parsed, sema, facts, {options.checkTrust});
+        std::optional<CodeDemandResult> ownedDemand;
+        const CodeDemandResult* demandPtr = nullptr;
+        if (precomputedDemand && precomputedDemand->graph &&
+            precomputedDemand->graph->checkTrust == options.checkTrust) {
+            demandPtr = precomputedDemand;
+        } else {
+            ownedDemand = analyzeCodeDemand(parsed, sema, facts, {options.checkTrust});
+            demandPtr = &*ownedDemand;
+        }
+        const CodeDemandResult& demand = *demandPtr;
         if (demand.status != CodeDemandStatus::Complete || !demand.graph)
             throw CodegenDiagnostic{demand.diagnostic, demand.offset};
         if (!demand.graph->functions.empty() && demand.verification != CodeVerification::Verified)

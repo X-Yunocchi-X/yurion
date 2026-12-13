@@ -2,6 +2,7 @@
 
 #include "code_demand.hpp"
 #include "codegen.hpp"
+#include "diagnostics.hpp"
 #include "fact_analysis.hpp"
 #include "lexer.hpp"
 #include "parser.hpp"
@@ -56,22 +57,22 @@ CompilerResult makeError(ErrorCategory category,
 bool readSourceFile(const fs::path& path, std::string& contentOut, std::string& errorOut) {
     std::error_code ec;
     if (!fs::exists(path, ec)) {
-        errorOut = "input file does not exist: " + path.string();
+        errorOut = "input file does not exist: " + pathToUtf8(path);
         return false;
     }
     if (fs::is_directory(path, ec)) {
-        errorOut = "input path is a directory, not a source file: " + path.string();
+        errorOut = "input path is a directory, not a source file: " + pathToUtf8(path);
         return false;
     }
     std::ifstream file(path, std::ios::binary);
     if (!file) {
-        errorOut = "failed to open input file: " + path.string();
+        errorOut = "failed to open input file: " + pathToUtf8(path);
         return false;
     }
     std::ostringstream buffer;
     buffer << file.rdbuf();
     if (!file && !file.eof()) {
-        errorOut = "failed to read input file: " + path.string();
+        errorOut = "failed to read input file: " + pathToUtf8(path);
         return false;
     }
     contentOut = buffer.str();
@@ -87,6 +88,7 @@ enum class MainEntryState {
 struct MainEntryCheck {
     MainEntryState state = MainEntryState::Missing;
     std::string reason;
+    std::optional<std::size_t> offset;
 };
 
 MainEntryCheck inspectMainEntry(const ParseResult& parsed, const SemaResult& sema) {
@@ -94,29 +96,31 @@ MainEntryCheck inspectMainEntry(const ParseResult& parsed, const SemaResult& sem
         if (fn.name != "main") continue;
         const auto idxIt = sema.functionIndices.find(&fn);
         if (idxIt == sema.functionIndices.end()) {
-            return {MainEntryState::Invalid, "internal error: missing semantic record for 'main'"};
+            return {MainEntryState::Invalid,
+                    "internal error: missing semantic record for 'main'", fn.offset};
         }
         const auto& info = sema.functions[idxIt->second];
         if (info.isCode) {
             return {MainEntryState::Invalid,
-                    "'main' must be an ordinary function, not a 'code func'"};
+                    "'main' must be an ordinary function, not a 'code func'", fn.offset};
         }
         if (!info.paramTypes.empty()) {
-            return {MainEntryState::Invalid, "'main' must not take any parameters"};
+            return {MainEntryState::Invalid, "'main' must not take any parameters", fn.offset};
         }
         if (info.returnType != Type::I32) {
             return {MainEntryState::Invalid,
-                    "'main' must return 'i32', found '" + std::string(typeName(info.returnType)) + "'"};
+                    "'main' must return 'i32', found '" + std::string(typeName(info.returnType)) + "'",
+                    fn.returnTypeOffset};
         }
         for (const auto& clause : fn.contracts) {
             if (clause.kind == ContractClauseKind::Requires) {
                 return {MainEntryState::Invalid,
-                        "'main' must not declare 'requires' clauses"};
+                        "'main' must not declare 'requires' clauses", clause.offset};
             }
         }
-        return {MainEntryState::Valid, {}};
+        return {MainEntryState::Valid, {}, fn.offset};
     }
-    return {MainEntryState::Missing, "executable requires a 'main() i32' entry function"};
+    return {MainEntryState::Missing, "executable requires a 'main() i32' entry function", std::nullopt};
 }
 
 void initializeX86BackendOnce() {
@@ -289,15 +293,16 @@ bool optimizeModule(llvm::Module& module,
 
 bool emitLlvmIrFile(const llvm::Module& module, const fs::path& outputPath, std::string& errorOut) {
     std::error_code ec;
-    llvm::raw_fd_ostream out(outputPath.string(), ec, llvm::sys::fs::OF_Text);
+    const std::string utf8Path = pathToUtf8(outputPath);
+    llvm::raw_fd_ostream out(utf8Path, ec, llvm::sys::fs::OF_Text);
     if (ec) {
-        errorOut = "failed to open output IR file '" + outputPath.string() + "': " + ec.message();
+        errorOut = "failed to open output IR file '" + utf8Path + "': " + ec.message();
         return false;
     }
     module.print(out, nullptr);
     out.flush();
     if (out.has_error()) {
-        errorOut = "failed while writing output IR file '" + outputPath.string() + "'";
+        errorOut = "failed while writing output IR file '" + utf8Path + "'";
         out.clear_error();
         return false;
     }
@@ -310,12 +315,13 @@ bool emitMachineFile(llvm::Module& module,
                      llvm::CodeGenFileType fileType,
                      std::string& errorOut) {
     std::error_code ec;
+    const std::string utf8Path = pathToUtf8(outputPath);
     llvm::sys::fs::OpenFlags flags = (fileType == llvm::CodeGenFileType::AssemblyFile)
                                          ? llvm::sys::fs::OF_Text
                                          : llvm::sys::fs::OF_None;
-    llvm::raw_fd_ostream out(outputPath.string(), ec, flags);
+    llvm::raw_fd_ostream out(utf8Path, ec, flags);
     if (ec) {
-        errorOut = "failed to open output file '" + outputPath.string() + "': " + ec.message();
+        errorOut = "failed to open output file '" + utf8Path + "': " + ec.message();
         return false;
     }
 
@@ -328,7 +334,7 @@ bool emitMachineFile(llvm::Module& module,
     pm.run(module);
     out.flush();
     if (out.has_error()) {
-        errorOut = "failed while writing output file '" + outputPath.string() + "'";
+        errorOut = "failed while writing output file '" + utf8Path + "'";
         out.clear_error();
         return false;
     }
@@ -358,11 +364,12 @@ const char* errorCategoryName(ErrorCategory category) {
 fs::path defaultOutputPath(const fs::path& inputPath, CommandMode mode) {
     fs::path stem = inputPath.stem();
     if (stem.empty()) stem = "a";
+    std::wstring base = stem.wstring();
     switch (mode) {
-        case CommandMode::BuildExecutable: return stem.replace_extension(".exe");
-        case CommandMode::EmitIR: return stem.replace_extension(".ll");
-        case CommandMode::EmitAsm: return stem.replace_extension(".s");
-        case CommandMode::EmitObject: return stem.replace_extension(".obj");
+        case CommandMode::BuildExecutable: return fs::path(base + L".exe");
+        case CommandMode::EmitIR: return fs::path(base + L".ll");
+        case CommandMode::EmitAsm: return fs::path(base + L".s");
+        case CommandMode::EmitObject: return fs::path(base + L".obj");
         case CommandMode::Run:
         case CommandMode::Check: return {};
     }
@@ -370,6 +377,8 @@ fs::path defaultOutputPath(const fs::path& inputPath, CommandMode mode) {
 }
 
 CompilerResult executeCompiler(const CompilerOptions& options) {
+    const std::string displayInputPath = pathToUtf8(options.inputPath);
+
     // 1. Read source file.
     std::string source;
     std::string ioError;
@@ -388,10 +397,15 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
                              ? *options.outputPath
                              : defaultOutputPath(options.inputPath, options.mode);
         std::string aliasError;
-        if (pathsReferToSameFile(options.inputPath, resolvedOutput, aliasError)) {
+        const bool same = pathsReferToSameFile(options.inputPath, resolvedOutput, aliasError);
+        if (!aliasError.empty()) {
+            return makeError(ErrorCategory::CliArgument,
+                             "cannot verify that output path differs from input file: " + aliasError);
+        }
+        if (same) {
             return makeError(ErrorCategory::CliArgument,
                              "output path must not overwrite the input source file: '" +
-                                 resolvedOutput.string() + "'");
+                                 pathToUtf8(resolvedOutput) + "'");
         }
     }
 
@@ -400,8 +414,9 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     if (!lexed.errors.empty()) {
         std::ostringstream oss;
         for (std::size_t i = 0; i < lexed.errors.size(); ++i) {
-            if (i > 0) oss << '\n';
-            oss << lexed.errors[i].message << " (offset " << lexed.errors[i].offset << ")";
+            if (i > 0) oss << "\n\n";
+            oss << formatSourceDiagnostic(displayInputPath, source,
+                                          lexed.errors[i].offset, lexed.errors[i].message);
         }
         return makeError(ErrorCategory::Lex, oss.str());
     }
@@ -410,8 +425,8 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     ParseResult parsed = parse(lexed);
     if (!parsed.ok()) {
         return makeError(ErrorCategory::Parse,
-                         parsed.error->message + " (offset " +
-                             std::to_string(parsed.error->offset) + ")");
+                         formatSourceDiagnostic(displayInputPath, source,
+                                                parsed.error->offset, parsed.error->message));
     }
 
     // 4. Semantic analysis.
@@ -419,8 +434,9 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     if (!sema.ok()) {
         std::ostringstream oss;
         for (std::size_t i = 0; i < sema.errors.size(); ++i) {
-            if (i > 0) oss << '\n';
-            oss << sema.errors[i].message << " (offset " << sema.errors[i].offset << ")";
+            if (i > 0) oss << "\n\n";
+            oss << formatSourceDiagnostic(displayInputPath, source,
+                                          sema.errors[i].offset, sema.errors[i].message);
         }
         return makeError(ErrorCategory::Sema, oss.str());
     }
@@ -432,15 +448,17 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
         bool hasFactError = false;
         for (const auto& diag : facts.diagnostics) {
             if (diag.kind == FactDiagnosticKind::Error) {
-                if (hasFactError) errs << '\n';
-                errs << diag.message << " (offset " << diag.offset << ")";
+                if (hasFactError) errs << "\n\n";
+                errs << formatSourceDiagnostic(displayInputPath, source,
+                                               diag.offset, diag.message);
                 hasFactError = true;
             }
         }
         if (!hasFactError) {
             for (const auto& ob : facts.obligations) {
                 if (ob.status == ObligationStatus::Failed) {
-                    errs << "failed verification obligation (offset " << ob.offset << ")";
+                    errs << formatSourceDiagnostic(displayInputPath, source,
+                                                   ob.offset, "failed verification obligation");
                     hasFactError = true;
                     break;
                 }
@@ -454,28 +472,26 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     // 6. CodeDemand analysis, verification status, and lowering support check.
     CodeDemandResult demand = analyzeCodeDemand(parsed, sema, facts, {options.checkTrust});
     if (demand.status == CodeDemandStatus::Error) {
+        std::string msg = demand.diagnostic.empty() ? "code demand analysis failed" : demand.diagnostic;
         return makeError(ErrorCategory::Verification,
-                         demand.diagnostic.empty()
-                             ? "code demand analysis failed"
-                             : demand.diagnostic + " (offset " +
-                                   std::to_string(demand.offset) + ")");
+                         formatSourceDiagnostic(displayInputPath, source, demand.offset, msg));
     }
     if (demand.status == CodeDemandStatus::Incomplete || !demand.graph) {
+        std::string msg = demand.diagnostic.empty()
+                              ? "incomplete code demand structure; static verification did not complete"
+                              : demand.diagnostic;
         return makeError(ErrorCategory::Verification,
-                         demand.diagnostic.empty()
-                             ? "incomplete code demand structure; static verification did not complete"
-                             : demand.diagnostic + " (offset " +
-                                   std::to_string(demand.offset) + ")");
+                         formatSourceDiagnostic(displayInputPath, source, demand.offset, msg));
     }
     const bool hasCodeDemandRegions = !demand.graph->functions.empty();
     if (demand.verification == CodeVerification::Failed ||
         demand.verification == CodeVerification::Pending ||
         (hasCodeDemandRegions && demand.verification != CodeVerification::Verified)) {
+        std::string msg = demand.diagnostic.empty()
+                              ? "static verification of Code failed or remained pending"
+                              : demand.diagnostic;
         return makeError(ErrorCategory::Verification,
-                         demand.diagnostic.empty()
-                             ? "static verification of Code failed or remained pending"
-                             : demand.diagnostic + " (offset " +
-                                   std::to_string(demand.offset) + ")");
+                         formatSourceDiagnostic(displayInputPath, source, demand.offset, msg));
     }
 
     if (options.mode == CommandMode::Check) {
@@ -494,11 +510,11 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     }
 
     if (demand.lowering != CodeLowering::Supported) {
+        std::string msg = demand.diagnostic.empty()
+                              ? "program uses constructs not supported by current backend lowering"
+                              : demand.diagnostic;
         return makeError(ErrorCategory::UnsupportedLowering,
-                         demand.diagnostic.empty()
-                             ? "program uses constructs not supported by current backend lowering"
-                             : demand.diagnostic + " (offset " +
-                                   std::to_string(demand.offset) + ")");
+                         formatSourceDiagnostic(displayInputPath, source, demand.offset, msg));
     }
 
     // 7. Entry point validation.
@@ -506,20 +522,31 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     const bool needsExecutable =
         (options.mode == CommandMode::BuildExecutable || options.mode == CommandMode::Run);
     if (needsExecutable && mainCheck.state != MainEntryState::Valid) {
+        if (mainCheck.offset.has_value()) {
+            return makeError(ErrorCategory::Sema,
+                             formatSourceDiagnostic(displayInputPath, source,
+                                                    *mainCheck.offset, mainCheck.reason));
+        }
         return makeError(ErrorCategory::Sema, mainCheck.reason);
     }
 
-    // 8. LLVM IR generation.
+    // 8. LLVM IR generation (all CLI codegen modes uniformly use PanicMode::Report
+    //    and safely reuse the verified CodeDemandResult).
     llvm::LLVMContext llvmContext;
-    CodegenResult codegen = generateIR(parsed, sema, facts, llvmContext, {options.checkTrust});
+    CodegenOptions codegenOpts;
+    codegenOpts.checkTrust = options.checkTrust;
+    codegenOpts.panicMode = PanicMode::Report;
+    codegenOpts.sourceName = displayInputPath;
+    codegenOpts.sourceText = source;
+
+    CodegenResult codegen = generateIR(parsed, sema, facts, llvmContext, codegenOpts, &demand);
     if (!codegen.ok()) {
         std::ostringstream oss;
         for (std::size_t i = 0; i < codegen.diagnostics.size(); ++i) {
-            if (i > 0) oss << '\n';
-            oss << codegen.diagnostics[i].message;
-            if (codegen.diagnostics[i].offset != 0) {
-                oss << " (offset " << codegen.diagnostics[i].offset << ")";
-            }
+            if (i > 0) oss << "\n\n";
+            oss << formatSourceDiagnostic(displayInputPath, source,
+                                          codegen.diagnostics[i].offset,
+                                          codegen.diagnostics[i].message);
         }
         return makeError(ErrorCategory::CodeEmit, oss.str());
     }
@@ -609,6 +636,10 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
     if (linkRes.timedOut) {
         return makeError(ErrorCategory::Linker, "linker process timed out");
     }
+    if (!linkRes.completed) {
+        return makeError(ErrorCategory::Linker,
+                         linkRes.error.empty() ? "failed to wait for linker process" : linkRes.error);
+    }
     if (linkRes.exitCode != 0) {
         return makeError(ErrorCategory::Linker,
                          "linker exited with code " + std::to_string(linkRes.exitCode),
@@ -623,8 +654,9 @@ CompilerResult executeCompiler(const CompilerOptions& options) {
 
     // 12. Run mode: execute the freshly linked native executable directly.
     ProcessResult runRes = runProcess(exePath, {}, false, 0);
-    if (!runRes.launched) {
-        return makeError(ErrorCategory::Execution, runRes.error);
+    if (!runRes.launched || !runRes.completed) {
+        return makeError(ErrorCategory::Execution,
+                         runRes.error.empty() ? "failed to execute compiled program" : runRes.error);
     }
 
     CompilerResult runResult;
