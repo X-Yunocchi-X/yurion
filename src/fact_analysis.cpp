@@ -101,20 +101,33 @@ bool AbstractState::hasBinding(SymbolId id) const {
     return bindings_.find(id) != bindings_.end();
 }
 
+namespace {
+TrackedValue implicitTopLike(const AbstractValue& sample);
+}
+
 AbstractState AbstractState::join(const AbstractState& a, const AbstractState& b) {
     if (!a.reachable_) return b;
     if (!b.reachable_) return a;
 
     AbstractState out = AbstractState::reachable();
+    auto joinMissing = [&](SymbolId id, const TrackedValue& present) {
+        TrackedValue top = implicitTopLike(present.value);
+        top.origins |= present.origins;
+        out.bindings_.emplace(id, top);
+    };
     for (const auto& [id, trackedA] : a.bindings_) {
         const auto itB = b.bindings_.find(id);
         if (itB == b.bindings_.end()) {
+            joinMissing(id, trackedA);
             continue;
         }
         const auto joined = AbstractValue::join(trackedA.value, itB->second.value);
         if (joined.has_value()) {
             out.bindings_.emplace(id, TrackedValue{*joined, trackedA.origins | itB->second.origins});
         }
+    }
+    for (const auto& [id, trackedB] : b.bindings_) {
+        if (!a.hasBinding(id)) joinMissing(id, trackedB);
     }
     return out;
 }
@@ -1329,7 +1342,7 @@ private:
             }
         }
 
-        // Final safeguard: merge all origin bits on modified symbols so subsumption holds.
+        // Even saturating provenance is only a candidate until the transfer is checked.
         const FactOriginMask allOrigins = FactOrigin::Type | FactOrigin::Constant |
                                           FactOrigin::Derived | FactOrigin::Branch |
                                           FactOrigin::Requires | FactOrigin::Ensures |
@@ -1337,6 +1350,11 @@ private:
         for (const SymbolId id : modified) {
             const SymbolInfo& sym = sema_.symbols[id];
             fallback.set(id, AbstractState::topForType(sym.baseType), allOrigins);
+        }
+        if (!fallback.subsumes(transferFn(fallback))) {
+            // Abort even nested dry runs; no partial results may escape.
+            throw FactDiagnostic{FactDiagnosticKind::Error,
+                                 "could not verify loop post-fixpoint", body.offset};
         }
         return fallback;
     }
@@ -2596,7 +2614,12 @@ FactAnalysisResult analyzeFacts(const ParseResult& parseResult,
     }
 
     FactAnalyzer analyzer(parseResult.program, semaResult, budget);
-    return analyzer.run();
+    try {
+        return analyzer.run();
+    } catch (const FactDiagnostic& failure) {
+        result.diagnostics.push_back(failure);
+        return result;
+    }
 }
 
 }  // namespace yurion

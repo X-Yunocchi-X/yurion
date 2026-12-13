@@ -154,3 +154,23 @@ add_test(NAME yurion_parser_tests COMMAND parser_tests)
 add_test(NAME yurion_sema_tests COMMAND sema_tests)
 add_test(NAME yurion_abstract_value_tests COMMAND abstract_value_tests)
 add_test(NAME yurion_fact_analysis_tests COMMAND fact_analysis_tests)
+
+add_library(yurion_codegen STATIC src/codegen.cpp)
+target_link_libraries(yurion_codegen PUBLIC yurion_fact_analysis ${LLVM_LIBS})
+
+add_executable(codegen_tests tests/codegen_tests.cpp)
+target_link_libraries(codegen_tests PRIVATE yurion_codegen)
+set_target_properties(yurion_codegen codegen_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+add_test(NAME yurion_codegen_tests COMMAND codegen_tests)
+find_program(YURION_LLI lli PATHS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+find_program(YURION_OPT opt PATHS "${LLVM_TOOLS_BINARY_DIR}" NO_DEFAULT_PATH)
+if(YURION_LLI AND YURION_OPT)
+    add_test(NAME yurion_codegen_execution
+        COMMAND codegen_tests "${YURION_LLI}" "${YURION_OPT}")
+else()
+    message(WARNING "LLVM lli or opt unavailable; skipping CodeGen execution tests")
+endif()

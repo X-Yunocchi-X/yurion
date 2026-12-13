@@ -36,6 +36,41 @@ struct Pipeline {
     }
 };
 
+void testMissingBindingsAndFallback() {
+    auto a = AbstractState::reachable();
+    auto b = AbstractState::reachable();
+    a.set(0, AbstractValue::fromInt(IntInterval::constant(7)), FactOrigin::Trusted);
+    b.set(1, AbstractValue::fromBool(BoolDomain::True), FactOrigin::Assert);
+    const auto joined = AbstractState::join(a, b);
+    CHECK(joined == AbstractState::join(b, a));
+    CHECK(joined.subsumes(a) && joined.subsumes(b));
+    CHECK(joined.get(0, Type::I32).asInt() == IntInterval::i32Full());
+    CHECK(joined.get(1, Type::Bool).asBool() == BoolDomain::Unknown);
+    CHECK(joined.getOrigins(0, Type::I32) == (FactOrigin::Trusted | FactOrigin::Type));
+    CHECK(joined.getOrigins(1, Type::Bool) == (FactOrigin::Assert | FactOrigin::Type));
+    CHECK(AbstractState::join(a, AbstractState::unreachable()) == a);
+
+    Pipeline loops("func f(x: i32) i32 { var n = 0; for n < x { "
+                   "for n < 10 { n++; } n++; } return n; }", {0, 0, 0});
+    CHECK(loops.sema.ok() && !loops.facts.hasErrors());
+    CHECK(loops.facts.stmtSafety.size() == 2);
+
+    // Provenance travels one binding per transfer, beyond the eight fallback retries.
+    const std::string prefix =
+        "func slow(x: i32, run: bool) i32 { trustme x > 0; "
+        "var a = 0; var b = 0; var c = 0; var d = 0; var e = 0; "
+        "var f = 0; var g = 0; var h = 0; var i = 0; "
+        "for run { i = h; h = g; g = f; f = e; e = d; d = c; c = b; b = a; a = x; ";
+    Pipeline saturated(prefix + "} return i; }", {0, 0, 0});
+    CHECK(saturated.sema.ok() && !saturated.facts.hasErrors());
+
+    // Saturation adds origins to i that the unmodified local has not seen yet.
+    Pipeline failed(prefix + "let local = i; } return i; }", {0, 0, 0});
+    CHECK(failed.sema.ok() && failed.facts.hasErrors());
+    CHECK(failed.facts.diagnostics.size() == 1);
+    CHECK(failed.facts.obligations.empty() && failed.facts.exprValues.empty());
+}
+
 void testConstantsAndCheckedParam() {
     Pipeline p(
         "func f(x: i32) i32 {\n"
@@ -958,6 +993,7 @@ void testLoopFixpointWideningNarrowingAndContracts() {
 }  // namespace
 
 int main() {
+    testMissingBindingsAndFallback();
     testConstantsAndCheckedParam();
     testAssignmentInvalidationSnapshotAndShadowing();
     testIfRefinementBranchJoinAndEarlyReturn();
