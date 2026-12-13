@@ -285,8 +285,20 @@ private:
     }
 
     void recordCheckedResult(const Expr& expr, const CheckedIntResult& checked) {
-        result_.checkedExprResults.insert_or_assign(&expr, checked);
-        recordExprSafety(expr, checked.safety);
+        const auto it = result_.checkedExprResults.find(&expr);
+        if (it == result_.checkedExprResults.end()) {
+            result_.checkedExprResults.emplace(&expr, checked);
+            recordExprSafety(expr, checked.safety);
+            return;
+        }
+        it->second.exactMathRange =
+            IntInterval::join(it->second.exactMathRange, checked.exactMathRange);
+        it->second.normalResultRange =
+            IntInterval::join(it->second.normalResultRange, checked.normalResultRange);
+        if (it->second.safety != checked.safety) {
+            it->second.safety = SafetyResult::Unknown;
+        }
+        result_.exprSafety[&expr] = it->second.safety;
     }
 
     void recordStmtSafety(const Stmt& stmt, SafetyResult safety) {
@@ -480,21 +492,24 @@ private:
             return state;
         }
 
-        const bool isCodeBinding = decl.isCode;
-        if (isCodeBinding) {
+        const bool entersCodeRegion = decl.isCode;
+        const bool isCodeContextLet =
+            decl.isCode || (decl.kind == VarDeclKind::Let && inCodeBlockDepth_ > 0);
+        if (entersCodeRegion) {
             ++inCodeBlockDepth_;
         }
 
-        // Preserve state before evaluating a `code let` initializer so undemanded Code
-        // calculations cannot render subsequent normal statements unreachable.
+        // Preserve pre-binding state for any Code-context `let` (`code let`, or ordinary `let`
+        // inside a `code func` / `CodeBlockExpr`) so an undemanded computation whose checked
+        // arithmetic produces Bottom cannot prematurely mark subsequent statements unreachable.
         const AbstractState preCodeState = state;
         ExprEval initEval = analyzeExpr(*decl.initializer, std::move(state), ArithmeticMode::CheckedFixedWidth);
 
-        if (isCodeBinding) {
+        if (entersCodeRegion) {
             --inCodeBlockDepth_;
         }
 
-        if (isCodeBinding) {
+        if (isCodeContextLet) {
             AbstractState nextState = preCodeState;
             if (!initEval.value.isBottom()) {
                 nextState.set(symId, std::move(initEval.value));
@@ -785,7 +800,10 @@ private:
     // Expressions
     // ------------------------------------------------------------------------
 
-    ExprEval analyzeExpr(const Expr& expr, AbstractState state, ArithmeticMode mode) {
+    ExprEval analyzeExpr(const Expr& expr,
+                         AbstractState state,
+                         ArithmeticMode mode,
+                         bool recordFacts = true) {
         const Type baseType = exprBaseType(expr);
         if (!state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(baseType), std::move(state)};
@@ -796,13 +814,13 @@ private:
             const AbstractValue val =
                 parsed.has_value() ? AbstractValue::fromInt(IntInterval::constant(*parsed))
                                    : AbstractValue::fromInt(IntInterval::i32Full());
-            recordExprValue(expr, val);
+            if (recordFacts) recordExprValue(expr, val);
             return ExprEval{val, std::move(state)};
         }
 
         if (const auto* boolExpr = dynamic_cast<const BoolExpr*>(&expr)) {
             const AbstractValue val = AbstractValue::fromBool(boolFromConstant(boolExpr->value));
-            recordExprValue(expr, val);
+            if (recordFacts) recordExprValue(expr, val);
             return ExprEval{val, std::move(state)};
         }
 
@@ -810,44 +828,50 @@ private:
             const auto it = sema_.nameBindings.find(nameExpr);
             if (it == sema_.nameBindings.end()) {
                 const AbstractValue top = AbstractState::topForType(baseType);
-                recordExprValue(expr, top);
+                if (recordFacts) recordExprValue(expr, top);
                 return ExprEval{top, std::move(state)};
             }
             const AbstractValue val = state.get(it->second, baseType);
-            recordExprValue(expr, val);
+            if (recordFacts) recordExprValue(expr, val);
             return ExprEval{val, std::move(state)};
         }
 
         if (const auto* unary = dynamic_cast<const UnaryExpr*>(&expr)) {
-            return analyzeUnaryExpr(*unary, std::move(state), mode);
+            return analyzeUnaryExpr(*unary, std::move(state), mode, recordFacts);
         }
 
         if (const auto* binary = dynamic_cast<const BinaryExpr*>(&expr)) {
-            return analyzeBinaryExpr(*binary, std::move(state), mode);
+            return analyzeBinaryExpr(*binary, std::move(state), mode, recordFacts);
         }
 
         if (const auto* call = dynamic_cast<const CallExpr*>(&expr)) {
-            return analyzeCallExpr(*call, std::move(state), mode);
+            return analyzeCallExpr(*call, std::move(state), mode, recordFacts);
         }
 
         if (const auto* codeBlock = dynamic_cast<const CodeBlockExpr*>(&expr)) {
+            if (!recordFacts) {
+                return ExprEval{AbstractState::topForType(baseType), std::move(state)};
+            }
             return analyzeCodeBlockExpr(*codeBlock, std::move(state));
         }
 
         if (const auto* inExpr = dynamic_cast<const InExpr*>(&expr)) {
-            return analyzeInExpr(*inExpr, std::move(state), mode);
+            return analyzeInExpr(*inExpr, std::move(state), mode, recordFacts);
         }
 
         if (const auto* chainExpr = dynamic_cast<const ChainedComparisonExpr*>(&expr)) {
-            return analyzeChainedComparisonExpr(*chainExpr, std::move(state), mode);
+            return analyzeChainedComparisonExpr(*chainExpr, std::move(state), mode, recordFacts);
         }
 
         const AbstractValue top = AbstractState::topForType(baseType);
-        recordExprValue(expr, top);
+        if (recordFacts) recordExprValue(expr, top);
         return ExprEval{top, std::move(state)};
     }
 
-    ExprEval analyzeUnaryExpr(const UnaryExpr& expr, AbstractState state, ArithmeticMode mode) {
+    ExprEval analyzeUnaryExpr(const UnaryExpr& expr,
+                              AbstractState state,
+                              ArithmeticMode mode,
+                              bool recordFacts) {
         // Handle `-2147483648` directly as an exact constant without triggering checkedNeg overflow.
         if (expr.op == UnaryOp::Minus) {
             if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(expr.operand.get())) {
@@ -855,33 +879,33 @@ private:
                 const auto neg = mag.has_value() ? MathInt::tryNeg(*mag) : std::nullopt;
                 if (neg.has_value()) {
                     const AbstractValue val = AbstractValue::fromInt(IntInterval::constant(*neg));
-                    recordExprValue(expr, val);
+                    if (recordFacts) recordExprValue(expr, val);
                     return ExprEval{val, std::move(state)};
                 }
             }
         }
 
-        ExprEval opEval = analyzeExpr(*expr.operand, std::move(state), mode);
+        ExprEval opEval = analyzeExpr(*expr.operand, std::move(state), mode, recordFacts);
         if (!opEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)), std::move(opEval.state)};
         }
 
         switch (expr.op) {
             case UnaryOp::Plus:
-                recordExprValue(expr, opEval.value);
+                if (recordFacts) recordExprValue(expr, opEval.value);
                 return opEval;
 
             case UnaryOp::Minus: {
                 const IntInterval& iv = opEval.value.asInt();
                 if (mode == ArithmeticMode::ExactMath) {
                     const AbstractValue val = AbstractValue::fromInt(IntInterval::neg(iv));
-                    recordExprValue(expr, val);
+                    if (recordFacts) recordExprValue(expr, val);
                     return ExprEval{val, std::move(opEval.state)};
                 }
                 const CheckedIntResult checked = checkedNeg(iv);
-                recordCheckedResult(expr, checked);
+                if (recordFacts) recordCheckedResult(expr, checked);
                 const AbstractValue val = AbstractValue::fromInt(checked.normalResultRange);
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 if (checked.safety == SafetyResult::ProvenFailure &&
                     inCodeBlockDepth_ == 0 && !exprInCodeContext(expr)) {
                     opEval.state.setUnreachable();
@@ -891,30 +915,33 @@ private:
 
             case UnaryOp::LogicalNot: {
                 const AbstractValue val = AbstractValue::fromBool(boolNot(opEval.value.asBool()));
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(opEval.state)};
             }
 
             case UnaryOp::BitNot: {
                 const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(opEval.state)};
             }
         }
         return ExprEval{AbstractState::topForType(exprBaseType(expr)), std::move(opEval.state)};
     }
 
-    ExprEval analyzeBinaryExpr(const BinaryExpr& expr, AbstractState state, ArithmeticMode mode) {
+    ExprEval analyzeBinaryExpr(const BinaryExpr& expr,
+                               AbstractState state,
+                               ArithmeticMode mode,
+                               bool recordFacts) {
         // Short-circuit logical operators follow control flow strictly.
         if (expr.op == BinaryOp::LogicalAnd) {
-            ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode);
+            ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode, recordFacts);
             if (!lhsEval.state.isReachable()) {
                 return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(lhsEval.state)};
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::False) {
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::False);
-                recordExprValue(expr, res);
+                if (recordFacts) recordExprValue(expr, res);
                 return ExprEval{res, refineCondition(lhsEval.state, *expr.left, false)};
             }
 
@@ -928,7 +955,7 @@ private:
             AbstractState outState = falseState;
 
             if (trueState.isReachable()) {
-                ExprEval rhsEval = analyzeExpr(*expr.right, std::move(trueState), mode);
+                ExprEval rhsEval = analyzeExpr(*expr.right, std::move(trueState), mode, recordFacts);
                 if (rhsEval.state.isReachable()) {
                     combined = boolJoin(combined, rhsEval.value.asBool());
                     outState = AbstractState::join(outState, rhsEval.state);
@@ -936,19 +963,19 @@ private:
             }
 
             const AbstractValue res = AbstractValue::fromBool(combined);
-            recordExprValue(expr, res);
+            if (recordFacts) recordExprValue(expr, res);
             return ExprEval{res, std::move(outState)};
         }
 
         if (expr.op == BinaryOp::LogicalOr) {
-            ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode);
+            ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode, recordFacts);
             if (!lhsEval.state.isReachable()) {
                 return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(lhsEval.state)};
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::True) {
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::True);
-                recordExprValue(expr, res);
+                if (recordFacts) recordExprValue(expr, res);
                 return ExprEval{res, refineCondition(lhsEval.state, *expr.left, true)};
             }
 
@@ -962,7 +989,7 @@ private:
             AbstractState outState = trueState;
 
             if (falseState.isReachable()) {
-                ExprEval rhsEval = analyzeExpr(*expr.right, std::move(falseState), mode);
+                ExprEval rhsEval = analyzeExpr(*expr.right, std::move(falseState), mode, recordFacts);
                 if (rhsEval.state.isReachable()) {
                     combined = boolJoin(combined, rhsEval.value.asBool());
                     outState = AbstractState::join(outState, rhsEval.state);
@@ -970,17 +997,17 @@ private:
             }
 
             const AbstractValue res = AbstractValue::fromBool(combined);
-            recordExprValue(expr, res);
+            if (recordFacts) recordExprValue(expr, res);
             return ExprEval{res, std::move(outState)};
         }
 
         // Standard left-to-right binary evaluation.
-        ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode);
+        ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode, recordFacts);
         if (!lhsEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)),
                             std::move(lhsEval.state)};
         }
-        ExprEval rhsEval = analyzeExpr(*expr.right, std::move(lhsEval.state), mode);
+        ExprEval rhsEval = analyzeExpr(*expr.right, std::move(lhsEval.state), mode, recordFacts);
         if (!rhsEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)),
                             std::move(rhsEval.state)};
@@ -997,16 +1024,16 @@ private:
                                               : (expr.op == BinaryOp::Sub) ? IntInterval::sub(l, r)
                                                                            : IntInterval::mul(l, r);
                     const AbstractValue val = AbstractValue::fromInt(exact);
-                    recordExprValue(expr, val);
+                    if (recordFacts) recordExprValue(expr, val);
                     return ExprEval{val, std::move(rhsEval.state)};
                 }
 
                 const CheckedIntResult checked = (expr.op == BinaryOp::Add)   ? checkedAdd(l, r)
                                                  : (expr.op == BinaryOp::Sub) ? checkedSub(l, r)
                                                                               : checkedMul(l, r);
-                recordCheckedResult(expr, checked);
+                if (recordFacts) recordCheckedResult(expr, checked);
                 const AbstractValue val = AbstractValue::fromInt(checked.normalResultRange);
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 if (checked.safety == SafetyResult::ProvenFailure &&
                     inCodeBlockDepth_ == 0 && !exprInCodeContext(expr)) {
                     rhsEval.state.setUnreachable();
@@ -1019,9 +1046,9 @@ private:
             case BinaryOp::Shl:
             case BinaryOp::Shr: {
                 // Unsupported in Y011-B: conservatively Unknown safety and full i32 range.
-                recordExprSafety(expr, SafetyResult::Unknown);
+                if (recordFacts) recordExprSafety(expr, SafetyResult::Unknown);
                 const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(rhsEval.state)};
             }
 
@@ -1029,7 +1056,7 @@ private:
             case BinaryOp::BitXor:
             case BinaryOp::BitOr: {
                 const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(rhsEval.state)};
             }
 
@@ -1040,7 +1067,7 @@ private:
                 const ProofResult p =
                     evaluateRelationalProof(expr.op, lhsEval.value.asInt(), rhsEval.value.asInt());
                 const AbstractValue val = AbstractValue::fromBool(boolDomainFromProof(p));
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(rhsEval.state)};
             }
 
@@ -1057,7 +1084,7 @@ private:
                                      : boolNotEqual(lhsEval.value.asBool(), rhsEval.value.asBool());
                 }
                 const AbstractValue val = AbstractValue::fromBool(resultBool);
-                recordExprValue(expr, val);
+                if (recordFacts) recordExprValue(expr, val);
                 return ExprEval{val, std::move(rhsEval.state)};
             }
 
@@ -1068,9 +1095,12 @@ private:
         return ExprEval{AbstractState::topForType(exprBaseType(expr)), std::move(rhsEval.state)};
     }
 
-    ExprEval analyzeCallExpr(const CallExpr& call, AbstractState state, ArithmeticMode mode) {
+    ExprEval analyzeCallExpr(const CallExpr& call,
+                             AbstractState state,
+                             ArithmeticMode mode,
+                             bool recordFacts) {
         for (const auto& arg : call.args) {
-            ExprEval argEval = analyzeExpr(*arg, std::move(state), mode);
+            ExprEval argEval = analyzeExpr(*arg, std::move(state), mode, recordFacts);
             state = std::move(argEval.state);
             if (!state.isReachable()) {
                 return ExprEval{AbstractState::bottomForType(exprBaseType(call)), std::move(state)};
@@ -1081,7 +1111,7 @@ private:
         const AbstractValue val =
             (retType == Type::Void) ? AbstractValue::fromInt(IntInterval::top())
                                     : AbstractState::topForType(retType);
-        if (retType != Type::Void) {
+        if (recordFacts && retType != Type::Void) {
             recordExprValue(call, val);
         }
         return ExprEval{val, std::move(state)};
@@ -1107,8 +1137,11 @@ private:
         return ExprEval{resultVal, std::move(outerState)};
     }
 
-    ExprEval analyzeInExpr(const InExpr& expr, AbstractState state, ArithmeticMode mode) {
-        ExprEval valEval = analyzeExpr(*expr.value, std::move(state), mode);
+    ExprEval analyzeInExpr(const InExpr& expr,
+                           AbstractState state,
+                           ArithmeticMode mode,
+                           bool recordFacts) {
+        ExprEval valEval = analyzeExpr(*expr.value, std::move(state), mode, recordFacts);
         if (!valEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(valEval.state)};
         }
@@ -1116,16 +1149,16 @@ private:
         const auto* range = dynamic_cast<const RangeExpr*>(expr.domain.get());
         if (!range) {
             const AbstractValue unknown = AbstractValue::fromBool(BoolDomain::Unknown);
-            recordExprValue(expr, unknown);
+            if (recordFacts) recordExprValue(expr, unknown);
             return ExprEval{unknown, std::move(valEval.state)};
         }
 
-        ExprEval startEval = analyzeExpr(*range->start, std::move(valEval.state), mode);
+        ExprEval startEval = analyzeExpr(*range->start, std::move(valEval.state), mode, recordFacts);
         if (!startEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(startEval.state)};
         }
 
-        ExprEval endEval = analyzeExpr(*range->end, std::move(startEval.state), mode);
+        ExprEval endEval = analyzeExpr(*range->end, std::move(startEval.state), mode, recordFacts);
         if (!endEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(endEval.state)};
         }
@@ -1135,21 +1168,22 @@ private:
                                            endEval.value.asInt(),
                                            range->isInclusive);
         const AbstractValue res = AbstractValue::fromBool(boolDomainFromProof(p));
-        recordExprValue(expr, res);
+        if (recordFacts) recordExprValue(expr, res);
         return ExprEval{res, std::move(endEval.state)};
     }
 
     ExprEval analyzeChainedComparisonExpr(const ChainedComparisonExpr& expr,
                                           AbstractState state,
-                                          ArithmeticMode mode) {
+                                          ArithmeticMode mode,
+                                          bool recordFacts) {
         if (expr.operands.size() < 2 || expr.ops.size() + 1 != expr.operands.size()) {
             const AbstractValue unknown = AbstractValue::fromBool(BoolDomain::Unknown);
-            recordExprValue(expr, unknown);
+            if (recordFacts) recordExprValue(expr, unknown);
             return ExprEval{unknown, std::move(state)};
         }
 
         // Evaluate each operand at most once, left-to-right, short-circuiting on proven false.
-        ExprEval prevEval = analyzeExpr(*expr.operands[0], std::move(state), mode);
+        ExprEval prevEval = analyzeExpr(*expr.operands[0], std::move(state), mode, recordFacts);
         if (!prevEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom), std::move(prevEval.state)};
         }
@@ -1160,7 +1194,8 @@ private:
         BoolDomain resultBool = BoolDomain::Bottom;
 
         for (std::size_t i = 0; i < expr.ops.size(); ++i) {
-            ExprEval nextEval = analyzeExpr(*expr.operands[i + 1], std::move(activeState), mode);
+            ExprEval nextEval =
+                analyzeExpr(*expr.operands[i + 1], std::move(activeState), mode, recordFacts);
             if (!nextEval.state.isReachable()) {
                 activeState = AbstractState::unreachable();
                 break;
@@ -1199,12 +1234,12 @@ private:
 
         AbstractState finalState = AbstractState::join(falseStates, activeState);
         const AbstractValue res = AbstractValue::fromBool(resultBool);
-        recordExprValue(expr, res);
+        if (recordFacts) recordExprValue(expr, res);
         return ExprEval{res, std::move(finalState)};
     }
 
     // ------------------------------------------------------------------------
-    // Condition Refinement
+    // Condition Refinement (pure read-only queries: recordFacts = false)
     // ------------------------------------------------------------------------
 
     AbstractState refineComparisonPair(const AbstractState& state,
@@ -1217,8 +1252,10 @@ private:
         }
         const BinaryOp effectiveOp = assumeTrue ? op : negateComparison(op);
 
-        const ExprEval lhsEval = analyzeExpr(lhsExpr, state, ArithmeticMode::CheckedFixedWidth);
-        const ExprEval rhsEval = analyzeExpr(rhsExpr, state, ArithmeticMode::CheckedFixedWidth);
+        const ExprEval lhsEval =
+            analyzeExpr(lhsExpr, state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
+        const ExprEval rhsEval =
+            analyzeExpr(rhsExpr, state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
         if (!lhsEval.value.isInt() || !rhsEval.value.isInt()) {
             return state;
         }
@@ -1326,12 +1363,12 @@ private:
                 return state;
             }
 
-            const ExprEval valEval =
-                analyzeExpr(*inExpr->value, state, ArithmeticMode::CheckedFixedWidth);
-            const ExprEval startEval =
-                analyzeExpr(*range->start, state, ArithmeticMode::CheckedFixedWidth);
-            const ExprEval endEval =
-                analyzeExpr(*range->end, state, ArithmeticMode::CheckedFixedWidth);
+            const ExprEval valEval = analyzeExpr(
+                *inExpr->value, state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
+            const ExprEval startEval = analyzeExpr(
+                *range->start, state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
+            const ExprEval endEval = analyzeExpr(
+                *range->end, state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
 
             if (!valEval.value.isInt() || !startEval.value.isInt() || !endEval.value.isInt()) {
                 return state;
@@ -1380,10 +1417,10 @@ private:
             // When assuming a chain is false, only mark unreachable if every link is proven true.
             bool allProven = true;
             for (std::size_t i = 0; i < chain->ops.size(); ++i) {
-                const ExprEval l =
-                    analyzeExpr(*chain->operands[i], state, ArithmeticMode::CheckedFixedWidth);
-                const ExprEval r =
-                    analyzeExpr(*chain->operands[i + 1], state, ArithmeticMode::CheckedFixedWidth);
+                const ExprEval l = analyzeExpr(
+                    *chain->operands[i], state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
+                const ExprEval r = analyzeExpr(
+                    *chain->operands[i + 1], state, ArithmeticMode::CheckedFixedWidth, /*recordFacts=*/false);
                 if (!l.value.isInt() || !r.value.isInt() ||
                     evaluateRelationalProof(chain->ops[i], l.value.asInt(), r.value.asInt()) !=
                         ProofResult::Proven) {

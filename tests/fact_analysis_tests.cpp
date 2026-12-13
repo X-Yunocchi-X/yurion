@@ -350,6 +350,101 @@ void testConservativeLoopsUnsupportedOpsAndContracts() {
     CHECK(p.facts.diagnostics.size() >= 2);
 }
 
+void testCodeLetReachabilityAndRefinementPurity() {
+    // 1) Ordinary `let` inside `code func` and `CodeBlockExpr` with ProvenFailure
+    //    must NOT mark subsequent statements or obligations unreachable.
+    {
+        Pipeline p(
+            "code func codeFuncUnusedOverflow() i32 {\n"
+            "    let unused = 2147483647 + 1;\n"
+            "    let ok = 42;\n"
+            "    return ok;\n"
+            "}\n"
+            "func codeBlockUnusedOverflow() i32 {\n"
+            "    code let task = {\n"
+            "        let unused = 2147483647 + 1;\n"
+            "        assert true;\n"
+            "        return 99;\n"
+            "    };\n"
+            "    return task;\n"
+            "}\n");
+
+        CHECK(p.parsed.ok() && p.sema.ok());
+
+        const auto& cf = p.parsed.program.functions[0];
+        const auto* cfUnused = dynamic_cast<const VarDeclStmt*>(cf.body->statements[0].get());
+        CHECK(cfUnused && p.facts.exprSafety.at(cfUnused->initializer.get()) == SafetyResult::ProvenFailure);
+        CHECK(p.facts.stmtReachable.at(cf.body->statements[1].get()) == true);
+        CHECK(p.facts.stmtReachable.at(cf.body->statements[2].get()) == true);
+        CHECK(p.facts.functionReturnValues.at(&cf) ==
+              AbstractValue::fromInt(IntInterval::constant(42)));
+
+        const auto& cbFn = p.parsed.program.functions[1];
+        const auto* taskDecl = dynamic_cast<const VarDeclStmt*>(cbFn.body->statements[0].get());
+        const auto* codeBlk =
+            taskDecl ? dynamic_cast<const CodeBlockExpr*>(taskDecl->initializer.get()) : nullptr;
+        CHECK(codeBlk != nullptr);
+        if (codeBlk) {
+            CHECK(p.facts.stmtReachable.at(codeBlk->body->statements[1].get()) == true);
+            CHECK(p.facts.stmtReachable.at(codeBlk->body->statements[2].get()) == true);
+        }
+        CHECK(p.facts.stmtReachable.at(cbFn.body->statements[1].get()) == true);
+        CHECK(p.facts.functionReturnValues.at(&cbFn) ==
+              AbstractValue::fromInt(IntInterval::constant(99)));
+    }
+
+    // 2) Repeated evaluation in `for cond` must monotonically join `checkedExprResults`
+    //    and keep `checkedExprResults.safety == exprSafety` (never overwritten by narrower state).
+    {
+        Pipeline p(
+            "func loopCondChecked() i32 {\n"
+            "    var i = 0;\n"
+            "    for i + 1 < 10 {\n"
+            "        i++;\n"
+            "    }\n"
+            "    return i;\n"
+            "}\n");
+
+        CHECK(p.parsed.ok() && p.sema.ok());
+        const auto* loop =
+            dynamic_cast<const ForCondStmt*>(p.parsed.program.functions[0].body->statements[1].get());
+        const auto* ltExpr = loop ? dynamic_cast<const BinaryExpr*>(loop->condition.get()) : nullptr;
+        const auto* addExpr = ltExpr ? ltExpr->left.get() : nullptr;
+        CHECK(addExpr != nullptr);
+        if (addExpr) {
+            CHECK(p.facts.exprSafety.at(addExpr) == SafetyResult::Unknown);
+            const CheckedIntResult& chk = p.facts.checkedExprResults.at(addExpr);
+            CHECK(chk.safety == SafetyResult::Unknown);
+            CHECK(chk.safety == p.facts.exprSafety.at(addExpr));
+            CHECK(chk.exactMathRange == IntInterval::closed(-2147483647LL, 2147483648LL));
+        }
+    }
+
+    // 3) Condition refinement must NOT record facts for unexecuted short-circuit RHS.
+    {
+        Pipeline p(
+            "func shortCircuitRefine(x: i32) i32 {\n"
+            "    if false && (x + 1 > 0) {\n"
+            "        return 1;\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n");
+
+        CHECK(p.parsed.ok() && p.sema.ok());
+        const auto* ifStmt =
+            dynamic_cast<const IfStmt*>(p.parsed.program.functions[0].body->statements[0].get());
+        const auto* land = ifStmt ? dynamic_cast<const BinaryExpr*>(ifStmt->condition.get()) : nullptr;
+        const auto* rhsGt = land ? dynamic_cast<const BinaryExpr*>(land->right.get()) : nullptr;
+        const auto* rhsAdd = rhsGt ? rhsGt->left.get() : nullptr;
+        CHECK(rhsAdd != nullptr);
+        if (rhsAdd) {
+            CHECK(p.facts.exprValues.count(rhsAdd) == 0);
+            CHECK(p.facts.exprSafety.count(rhsAdd) == 0);
+            CHECK(p.facts.checkedExprResults.count(rhsAdd) == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -359,6 +454,7 @@ int main() {
     testUnreachableBranchesOverflowAndCodeSafety();
     testShortCircuitAndChainedComparisons();
     testConservativeLoopsUnsupportedOpsAndContracts();
+    testCodeLetReachabilityAndRefinementPurity();
 
     if (gFailures != 0) {
         std::cerr << "fact_analysis_tests failed with " << gFailures << " failure(s).\n";
