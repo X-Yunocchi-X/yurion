@@ -20,7 +20,6 @@ class Builder {
     const Program& program;
     const SemaResult& sema;
     CodeDemandGraph& graph;
-    std::unordered_multimap<const Expr*, const VerificationObligation*> evidence;
 
     using Environment = std::unordered_map<SymbolId, ComputationId>;
     Environment env;
@@ -49,10 +48,8 @@ class Builder {
     }
 
 public:
-    Builder(const Program& p, const SemaResult& s, const FactAnalysisResult& facts,
-            CodeDemandGraph& g) : program(p), sema(s), graph(g) {
-        for (const auto& ob : facts.obligations) evidence.emplace(ob.predicate, &ob);
-    }
+    Builder(const Program& p, const SemaResult& s, CodeDemandGraph& g)
+        : program(p), sema(s), graph(g) {}
 
     void build() {
         // Function declarations are in source order. Leave pure ordinary bodies to Y012-A.
@@ -102,6 +99,7 @@ private:
         auto id = graph.nodes.size();
         graph.nodes.push_back({kind, type, region, std::move(inputs), expr, stmt});
         graph.nodes[id].control = here;
+        graph.nodes[id].position = graph.controls[here].steps.size();
         return id;
     }
 
@@ -125,16 +123,8 @@ private:
     }
 
     void obligation(CodeObligation ob) {
-        const auto [begin, end] = evidence.equal_range(ob.predicate);
-        for (auto it = begin; it != end; ++it) {
-            const auto& fact = *it->second;
-            if (fact.kind == ob.kind && fact.stmt == ob.statement && fact.call == ob.call &&
-                fact.fn == graph.regions[ob.region].function) {
-                ob.reportedStatus = fact.status;
-                break;
-            }
-        }
         ob.control = here;
+        ob.position = graph.controls[here].steps.size();
         if (ob.kind == ObligationKind::AssertCheck || ob.kind == ObligationKind::TrustmeCheck)
             step(StepKind::Check, graph.obligations.size());
         graph.regions[ob.region].obligations.push_back(graph.obligations.size());
@@ -168,6 +158,7 @@ private:
         auto entry = here;
         auto initial = env;
         auto [yes, no] = arms(region, test);
+        graph.controls[entry].steps.back().branch = &stmt;
 
         here = yes;
         bool yesReturns = statement(*stmt.thenBranch, region);
@@ -446,13 +437,19 @@ private:
             auto target = sema.callTargets.at(call);
             bool code = sema.functions[target].isCode;
             std::vector<ComputationId> args;
+            std::vector<ComputationId> eager;
             for (const auto& arg : call->args) {
                 auto input = expression(*arg, region);
                 args.push_back(input);
-                // Ordinary value expressions run even if the Code callee ignores this slot.
-                if (code && sema.exprContexts.at(arg.get()) == EvalContext::Normal &&
-                    sema.exprTypes.at(arg.get()).kind == ValueKind::Value)
-                    step(StepKind::Eager, input);
+                if (!code || sema.exprContexts.at(arg.get()) != EvalContext::Normal) continue;
+                if (sema.exprTypes.at(arg.get()).kind == ValueKind::Value) {
+                    eager.push_back(input);
+                } else if (graph.calls.contains(input)) {
+                    // Constructing a nested call evaluates its ordinary inputs even
+                    // when the enclosing callee never requests the nested result.
+                    const auto& prefix = graph.calls.at(input).eagerInputs;
+                    eager.insert(eager.end(), prefix.begin(), prefix.end());
+                }
             }
             for (const auto& clause : program.functions[target].contracts) {
                 if (clause.kind == ContractClauseKind::Requires)
@@ -462,7 +459,7 @@ private:
             if (!code)
                 return node(region, ComputationKind::OrdinaryInput, type, std::move(args), &expr);
             auto id = node(region, ComputationKind::Call, type, {}, &expr);
-            graph.calls.emplace(id, CodeCall{target, std::move(args)});
+            graph.calls.emplace(id, CodeCall{target, std::move(args), {}, std::move(eager)});
             return id;
         }
         throw Incomplete{"unsupported computation", expr.offset};
@@ -594,6 +591,7 @@ class Propagation {
             if (node.kind != ComputationKind::Call) continue;
 
             const auto& call = graph.calls.at(id);
+            work.insert(work.end(), call.eagerInputs.begin(), call.eagerInputs.end());
             auto& callee = graph.functions.at(call.calleeIndex);
             // Sema rejects recursive Code calls. Summaries are shared, actuals are local.
             if (local) summarize(callee);
@@ -611,6 +609,9 @@ public:
         classifySteps();
         for (auto& [id, call] : graph.calls) {
             const auto& fn = graph.functions.at(call.calleeIndex);
+            for (auto ob : graph.regions[fn.region].obligations)
+                if (graph.obligations[ob].kind == ObligationKind::EnsuresCheck)
+                    call.postconditions.push_back(ob);
             for (std::size_t i = 0; i < fn.parameters.size(); ++i)
                 call.actualForParameter.emplace(fn.parameters[i], call.arguments.at(i));
         }
@@ -654,7 +655,7 @@ static CodeDemandResult analyze(const ParseResult& parsed, const SemaResult& sem
     try {
         CodeDemandGraph graph;
         graph.checkTrust = options.checkTrust;
-        Builder(parsed.program, sema, facts, graph).build();
+        Builder(parsed.program, sema, graph).build();
         Propagation(graph).run();
         return {CodeDemandStatus::Complete, std::move(graph), {}};
     } catch (const Incomplete& issue) {
@@ -667,11 +668,82 @@ CodeDemandResult buildCodeDemandStructure(const ParseResult& parsed, const SemaR
     return analyze(parsed, sema, {}, options);
 }
 
+static bool attachEvidence(CodeDemandGraph& graph, const Program& program,
+                           const FactAnalysisResult& facts) {
+    if (!facts.analyzedFunctions || facts.analyzedFunctions != program.functions.data() ||
+        facts.analyzedFunctionCount != program.functions.size()) return false;
+
+    for (auto& node : graph.nodes) {
+        if (auto it = facts.exprSafety.find(node.expr); it != facts.exprSafety.end())
+            node.localSafety = it->second;
+        else if (auto it = facts.stmtSafety.find(node.stmt);
+                 node.kind != ComputationKind::Binding && it != facts.stmtSafety.end())
+            node.localSafety = it->second;
+    }
+    std::unordered_multimap<const Expr*, const VerificationObligation*> evidence;
+    for (const auto& ob : facts.obligations) evidence.emplace(ob.predicate, &ob);
+    bool complete = facts.recordedObligations == facts.obligations.size();
+    for (auto& ob : graph.obligations) {
+        const auto& region = graph.regions[ob.region];
+        const auto* fn = region.function;
+        // A requires declaration is an entry assumption. Each call has its own check.
+        if (ob.kind == ObligationKind::RequiresCheck && !ob.call) continue;
+        auto match = [&](ControlId control, std::size_t offset,
+                         std::optional<ComputationId> computation) {
+            auto [first, end] = evidence.equal_range(ob.predicate);
+            for (; first != end; ++first) {
+                const auto& fact = *first->second;
+                if (fact.kind != ob.kind || fact.stmt != ob.statement || fact.call != ob.call ||
+                    fact.fn != fn || fact.offset != offset) continue;
+                const bool valid = ob.kind == ObligationKind::TrustmeCheck
+                    ? fact.status == ObligationStatus::TrustUnchecked
+                    : ob.kind == ObligationKind::AssertCheck
+                        ? fact.status == ObligationStatus::RuntimeRequired ||
+                          fact.status == ObligationStatus::AlwaysFails ||
+                          fact.status == ObligationStatus::Proven
+                        : fact.status == ObligationStatus::Proven;
+                if (!valid || (fact.status == ObligationStatus::Proven &&
+                               (fact.dependencyOrigins & FactOrigin::Conditional))) break;
+                ob.sites.push_back({control, offset, computation, fact.dependencyOrigins});
+                ob.reportedStatus = fact.status;
+                return true;
+            }
+            return false;
+        };
+        if (ob.kind == ObligationKind::EnsuresCheck) {
+            bool covered = facts.normalFallthrough.contains(fn) &&
+                           facts.ensuresVerified.contains(fn) && facts.ensuresVerified.at(fn);
+            for (const auto& path : region.returns) {
+                auto it = facts.stmtReachable.find(path.statement);
+                if (it == facts.stmtReachable.end()) covered = false;
+                else if (it->second)
+                    covered &= match(path.control, path.statement->offset, path.value);
+            }
+            if (facts.normalFallthrough.contains(fn) && facts.normalFallthrough.at(fn)) {
+                auto exit = region.entry;
+                while (graph.controls[exit].next) exit = *graph.controls[exit].next;
+                covered &= match(exit, fn->offset, {});
+            }
+            if (!covered) ob.reportedStatus.reset();
+            complete &= covered;
+        } else if (ob.call) {
+            complete &= match(ob.control, ob.call->offset, graph.expressions.at(ob.call));
+        } else {
+            auto it = facts.stmtReachable.find(ob.statement);
+            if (it == facts.stmtReachable.end()) complete = false;
+            else if (it->second)
+                complete &= match(ob.control, ob.statement->offset, ob.predicateNode);
+        }
+    }
+    return complete;
+}
+
 CodeDemandResult analyzeCodeDemand(const ParseResult& parsed, const SemaResult& sema,
                                    const FactAnalysisResult& facts, CodeDemandOptions options) {
     auto result = analyze(parsed, sema, facts, options);
-    // B1/B2 facts do not certify Code reachability or instance-specific proof coverage.
-    if (result.graph) result.verification = CodeVerification::Pending;
+    if (result.graph)
+        result.verification = attachEvidence(*result.graph, parsed.program, facts)
+                                  ? CodeVerification::Verified : CodeVerification::Pending;
     return result;
 }
 

@@ -33,6 +33,8 @@ constexpr FactOriginMask Requires = 1U << 4;
 constexpr FactOriginMask Ensures  = 1U << 5;
 constexpr FactOriginMask Assert   = 1U << 6;
 constexpr FactOriginMask Trusted  = 1U << 7;
+// A delayed computation must complete before its result can be used.
+constexpr FactOriginMask Conditional = 1U << 8;
 }  // namespace FactOrigin
 
 struct TrackedValue {
@@ -63,7 +65,7 @@ enum class ObligationKind {
 };
 
 enum class ObligationStatus {
-    Proven,           // Statically proven; runtime check can be omitted.
+    Proven,           // Predicate only. Does not discharge computation dependencies.
     RuntimeRequired,  // Unknown for `assert`; runtime check must be preserved.
     AlwaysFails,      // Disproven for `assert`; guaranteed runtime panic.
     TrustUnchecked,   // Non-contradicted `trustme`; omitted normally, checked in --check-trust.
@@ -136,6 +138,11 @@ private:
 // Borrows non-owning AST node pointers from ParseResult; callers must keep
 // ParseResult and SemaResult alive while reading these side tables.
 struct FactAnalysisResult {
+    // Set only after the demand-aware pass finishes. AST storage must remain alive.
+    const FunctionDecl* analyzedFunctions = nullptr;
+    std::size_t analyzedFunctionCount = 0;
+    std::size_t recordedObligations = 0;
+    std::unordered_map<const FunctionDecl*, bool> normalFallthrough;
     std::vector<FactDiagnostic> diagnostics;
     std::vector<VerificationObligation> obligations;
 

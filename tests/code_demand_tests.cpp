@@ -241,6 +241,7 @@ void testStaticAndMissingEvidence() {
             CHECK(ob.reportedStatus == ObligationStatus::Proven);
     }
     p.facts.obligations.clear();
+    CHECK(analyzeCodeDemand(p.parsed, p.sema, p.facts).verification == CodeVerification::Pending);
     auto unknown = p.complete();
     for (const auto& ob : unknown.obligations) CHECK(!ob.reportedStatus);
 
@@ -289,6 +290,8 @@ struct Selection {
     bool noExit = false;
     std::optional<ComputationId> fails;
     bool failed = false;
+    bool discovering = false;
+    std::optional<ComputationId> diverges;
 
     int count(ComputationId id) const {
         return static_cast<int>(std::count_if(visited.begin(), visited.end(),
@@ -331,6 +334,7 @@ struct Selection {
         const auto& block = g.controls[id];
         for (const auto& step : block.steps) {
             if (!step.requiredOnReach &&
+                !(step.kind == StepKind::Branch && leadsToLoop(step, path)) &&
                 !(step.kind == StepKind::Loop && selectedLoops.contains({step.index, path})))
                 continue;
             switch (step.kind) {
@@ -360,6 +364,16 @@ struct Selection {
         return block.next && flow(*block.next, path);
     }
 
+    bool leadsToLoop(const ControlStep& branch, const Path& path) const {
+        for (const auto& [loop, instance] : selectedLoops) {
+            if (instance != path) continue;
+            std::optional<ControlId> id = g.loops[loop].entry;
+            for (; id; id = g.controls[*id].parent)
+                if (*id == branch.index || id == branch.alternative) return true;
+        }
+        return false;
+    }
+
     bool iterate(LoopId id, const Path& outer) {
         if (!entered.emplace(id, outer).second) return false;
         const auto& loop = g.loops[id];
@@ -377,7 +391,7 @@ struct Selection {
             if (flow(loop.body, path)) return true;
             CHECK(loop.backedge);
         }
-        if (!loop.normalExit && !failed) noExit = true;
+        if (!loop.normalExit && !failed && !discovering) noExit = true;
         return noExit || failed;
     }
 
@@ -392,6 +406,9 @@ struct Selection {
             return;
         }
         if (n.kind == ComputationKind::Call || n.nestedRegion) {
+            if (n.kind == ComputationKind::Call)
+                for (auto input : g.calls.at(id).eagerInputs) visit(input, path);
+            if (failed || noExit) return;
             path.push_back({id, {}});
             const auto& region = g.regions[target(id)];
             if (region.kind == RegionKind::DeferredInitializer) visit(*region.result, path);
@@ -400,7 +417,11 @@ struct Selection {
         }
         for (auto input : n.inputs) visit(input, path);
         if (failed || noExit) return;
-        if (id == fails) {
+        if (!discovering && id == diverges) {
+            noExit = true;
+            return;
+        }
+        if (!discovering && id == fails) {
             failed = true;
             return;
         }
@@ -436,15 +457,20 @@ struct Selection {
 
     void run(std::size_t function = 0) {
         auto start = g.regions[g.functions.at(function).region].entry;
-        flow(start, {});
-        // Replay selected loops at their original positions, including a demanded
-        // non-returning loop whose output is first referenced by a later return.
-        selectedLoops = std::move(entered);
-        entered.clear();
-        visited.clear();
-        checks.clear();
-        returned.clear();
-        noExit = failed = false;
+        // Finite path oracle only. Discover dependencies past simulated traps
+        // and divergence before observing their order on the selected path.
+        discovering = true;
+        for (;;) {
+            flow(start, {});
+            auto before = selectedLoops.size();
+            selectedLoops.insert(entered.begin(), entered.end());
+            entered.clear();
+            visited.clear();
+            checks.clear();
+            returned.clear();
+            if (selectedLoops.size() == before) break;
+        }
+        discovering = false;
         flow(start, {});
     }
 };
@@ -789,6 +815,126 @@ void testControlledObligations() {
     CHECK(noResult.noExit && noResult.checks.empty() && noResult.returned.empty());
 }
 
+void testOrdinaryOrder() {
+    const std::string helpers = R"(
+        func spin() i32 { for {} }
+        code func first(a: i32, b: i32) i32 { assert true; return a; }
+    )";
+    for (const char* value : {"spin() + first(10, 1 / 0)",
+                              "first(spin(), first(10, 1 / 0))",
+                              "first(0, first(spin(), 1 / 0))"}) {
+        Pipeline p(helpers + "func f() i32 { assert true; return " + value + "; }");
+        auto g = p.complete();
+        Selection s{g};
+        for (auto [expr, id] : g.expressions)
+            if (auto* call = dynamic_cast<const CallExpr*>(expr); call && call->callee == "spin")
+                s.diverges = id;
+        s.fails = op(g, BinaryOp::Div);
+        s.run(2);
+        CHECK(s.diverges && s.noExit && !s.failed && !s.count(*s.fails));
+        CHECK(s.checks.size() == 1 && s.checks[0].first == 1);
+    }
+    Pipeline nested(helpers + "func f() i32 { return first(1, first(2, 1 / 0)); }");
+    auto g = nested.complete();
+    Selection s{g};
+    s.fails = op(g, BinaryOp::Div);
+    s.run(2);
+    CHECK(s.failed && s.checks.empty() && g.demanded.nodes[*s.fails]);
+    CHECK(std::count_if(g.calls.begin(), g.calls.end(),
+                        [&](const auto& c) { return g.demanded.nodes[c.first]; }) == 1);
+}
+
+void testLoopDiscovery() {
+    Pipeline p(R"(
+        code func f(flag: bool) i32 {
+            if flag { return 3; }
+            var n = 0;
+            for { n = 1; }
+            assert 0 == 0;
+            return (1 / 0) + n;
+        }
+    )");
+    auto g = p.complete();
+    for (bool early : {false, true}) {
+        Selection s{g, [early](auto, const auto&) { return early; },
+                    [](auto, const auto&) { return 1; }};
+        s.fails = op(g, BinaryOp::Div);
+        s.run();
+        CHECK(!s.failed && s.noExit == !early && s.checks.empty());
+        CHECK(s.returned.size() == std::size_t(early) && !s.count(*s.fails));
+    }
+    Pipeline two(R"(
+        code func f() i32 {
+            var n = 0;
+            for i in 0..(1 / 0) { n = i; }
+            var m = 0;
+            for { m = 1; }
+            return m + n;
+        }
+    )");
+    auto both = two.complete();
+    Selection s{both, {}, [](auto, const auto&) { return 1; }};
+    s.fails = op(both, BinaryOp::Div);
+    s.run();
+    CHECK(s.failed && !s.noExit && s.entered.size() == 1);
+
+    Pipeline guarded("code func f(b: bool) i32 { var n = 0; if b { for { n = 1; } } "
+                     "assert true; return (1 / 0) + n; }");
+    auto conditional = guarded.complete();
+    for (bool flag : {false, true}) {
+        Selection path{conditional, [flag](auto, const auto&) { return flag; },
+                       [](auto, const auto&) { return 1; }};
+        path.fails = op(conditional, BinaryOp::Div);
+        path.run();
+        CHECK(path.noExit == flag && path.failed != flag && path.checks.empty() == flag);
+    }
+}
+
+void testProofSites() {
+    Pipeline p(R"(
+        code func f(b: bool, x: i32) i32 requires x >= 0 ensures result >= 0 {
+            if b { return x; }
+            return 0;
+        }
+        func g() i32 { return f(true, 1) + f(false, 2); }
+    )");
+    auto result = analyzeCodeDemand(p.parsed, p.sema, p.facts);
+    CHECK(result.verification == CodeVerification::Verified && result.graph);
+    const auto& g = *result.graph;
+    CHECK(g.calls.size() == 2 && g.obligations.size() == 4);
+    const auto& sites = g.obligations[1].sites;
+    CHECK(sites.size() == 2 && sites[0].control != sites[1].control);
+    CHECK(sites[0].computation != sites[1].computation);
+    CHECK(g.obligations[2].sites[0].computation != g.obligations[3].sites[0].computation);
+    for (const auto& [id, call] : g.calls) {
+        CHECK(call.postconditions == std::vector<ObligationId>{1});
+        CHECK(call.actualForParameter.contains(*sites[0].computation));
+    }
+    CHECK(analyzeCodeDemand(p.parsed, p.sema, {}).verification == CodeVerification::Pending);
+    auto duplicated = p.facts;
+    duplicated.obligations[0] = duplicated.obligations[1];
+    CHECK(analyzeCodeDemand(p.parsed, p.sema, duplicated).verification == CodeVerification::Pending);
+    duplicated = p.facts;
+    duplicated.obligations.back() = duplicated.obligations[2];
+    CHECK(analyzeCodeDemand(p.parsed, p.sema, duplicated).verification == CodeVerification::Pending);
+    for (std::size_t i = 0; i < p.facts.obligations.size(); ++i) {
+        auto partial = p.facts;
+        partial.obligations.erase(partial.obligations.begin() + i);
+        CHECK(analyzeCodeDemand(p.parsed, p.sema, partial).verification == CodeVerification::Pending);
+    }
+    Pipeline guarded("code func h(x: i32) i32 { trustme x > 0; assert x > 0; return x - 1; }");
+    auto checked = guarded.complete(true);
+    auto& assume = checked.obligations[0];
+    auto& check = checked.obligations[1];
+    CHECK(assume.position < check.position && assume.control == check.control);
+    CHECK(check.sites[0].origins & FactOrigin::Trusted);
+    CHECK(checked.nodes[op(checked, BinaryOp::Sub)].position > check.position);
+    CHECK(checked.nodes[op(checked, BinaryOp::Sub)].localSafety == SafetyResult::ProvenSafe);
+    Selection selected{checked};
+    selected.run();
+    CHECK(selected.checks.size() == 2 && selected.checks[0].first == 0);
+}
+
 void testVerificationBoundary() {
     Pipeline bad("code func f() i32 { prove false; return 1; }");
     auto strict = analyzeCodeDemand(bad.parsed, bad.sema, bad.facts);
@@ -801,16 +947,15 @@ void testVerificationBoundary() {
     auto missing = buildCodeDemandStructure(skipped.parsed, skipped.sema);
     CHECK(missing.graph && missing.graph->obligations.size() == 1);
     CHECK(!missing.graph->ifRequested.runtimeObligations[0]);
-    auto pending = analyzeCodeDemand(skipped.parsed, skipped.sema, skipped.facts);
-    CHECK(pending.verification == CodeVerification::Pending && pending.graph);
-    CHECK(!pending.graph->obligations.front().reportedStatus);
+    auto rejected = analyzeCodeDemand(skipped.parsed, skipped.sema, skipped.facts);
+    CHECK(rejected.verification == CodeVerification::Failed && !rejected.graph);
     Pipeline imprecise("code func f() i32 ensures result == 10 { var x = 0; "
                        "for i in 0..1 { x = 10; } return x; }");
     auto structure = buildCodeDemandStructure(imprecise.parsed, imprecise.sema);
     CHECK(structure.graph && structure.graph->loops.size() == 1);
     CHECK(structure.verification == CodeVerification::NotChecked);
     auto checked = analyzeCodeDemand(imprecise.parsed, imprecise.sema, imprecise.facts);
-    CHECK(checked.verification == CodeVerification::Failed && !checked.graph);
+    CHECK(checked.verification == CodeVerification::Verified && checked.graph);
 }
 
 void testBoundaries() {
@@ -824,7 +969,7 @@ void testBoundaries() {
         Pipeline p(text);
         auto result = analyzeCodeDemand(p.parsed, p.sema, p.facts);
         CHECK(result.status == CodeDemandStatus::Complete && result.graph);
-        CHECK(result.verification == CodeVerification::Pending);
+        CHECK(result.verification == CodeVerification::Verified);
         CHECK(result.lowering == CodeLowering::Unsupported);
     }
     for (const char* text : {"func f(", "code func f() i32 { return true; }",
@@ -854,6 +999,9 @@ int main() {
         testLoopControl();
         testControlledObligations();
         testVerificationBoundary();
+        testOrdinaryOrder();
+        testLoopDiscovery();
+        testProofSites();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

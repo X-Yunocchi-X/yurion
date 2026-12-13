@@ -36,6 +36,85 @@ struct Pipeline {
     }
 };
 
+void testDeferredFacts() {
+    Pipeline versions(R"(
+        code func f() i32 ensures result == 12 {
+            var x = 2147483647 + 1;
+            x = 2147483647 + 1;
+            x = 12;
+            prove x == 12;
+            return x;
+        }
+        code func first(a: i32, b: i32) i32 requires a == 3 ensures result == 3 {
+            return a;
+        }
+        code func g() i32 ensures result == 3 { return first(3, 2147483647 + 1); }
+    )");
+    CHECK(versions.parsed.ok() && versions.sema.ok() && !versions.facts.hasErrors());
+    int failures = 0;
+    for (auto [expr, safety] : versions.facts.exprSafety)
+        if (safety == SafetyResult::ProvenFailure) ++failures;
+    CHECK(failures == 3);
+    CHECK(versions.facts.obligations.size() == 5);
+    for (const auto& ob : versions.facts.obligations)
+        CHECK(ob.status == ObligationStatus::Proven);
+
+    for (const char* source : {
+        "code func f() i32 { var a = 2147483647 + 1; a = 1; prove false; return a; }",
+        "code func f() i32 { let a = 2147483647 + 1; prove a * 0 == 0; return 0; }",
+        "code func f() i32 ensures result == 1 { return 2147483647 + 1; }",
+        "code func f(x: i32) i32 requires x > 0 { return 0; } "
+        "code func g() i32 { let unused = f(2147483647 + 1); return 3; }",
+        "code func f() i32 { if (2147483647 + 1) > 0 { let a = 2; } prove false; return 3; }",
+        "code func f() i32 { var a = 1; if (2147483647 + 1) > 0 { a = 2; } "
+        "else { a = 2; } prove a == 2; return 3; }",
+        "code func f() i32 { for true {} prove false; return 1; }",
+        "code func f(x: i32, b: bool) i32 { if b { trustme x > 0; } "
+        "else { trustme x > 0; } prove x > 0; return 1; }",
+        "code func f() i32 { var x = 1; for (1 / 0) > 0 { x = 1; } "
+        "prove x == 1; return x; }",
+        "code func f() i32 { for i in 0..(2147483647 + 1) { prove false; } return 1; }",
+        "code func f() i32 ensures result == 5 { for {} return 1; }",
+        "code func f(n: i32) i32 ensures result == 1 { var a = 0; for i in 0..n { a = 1; } return a; }",
+        "code func f() i32 { code let unused = { prove false; return 0; }; return 1; }",
+        "code func f(x: i32) i32 ensures result > 0 { assert x > 0; return x; } "
+        "func g(x: i32) i32 { code let v = f(x); prove v > 0; return 0; }",
+        "code func f(x: i32) i32 { let v = x + 1; prove v <= 2147483647; return 1; }"
+    }) {
+        Pipeline bad(source);
+        if (!bad.parsed.ok() || !bad.sema.ok() || !bad.facts.hasErrors())
+            fail(__LINE__, source);
+        bool rejected = false;
+        for (const auto& ob : bad.facts.obligations)
+            rejected |= ob.status == ObligationStatus::Failed;
+        CHECK(rejected);
+    }
+
+    Pipeline paths(R"(
+        code func branch(b: bool) i32 {
+            var a = 2147483647 + 1;
+            if b { a = 5; prove a == 5; return a; }
+            assert a <= 2147483647;
+            return 1;
+        }
+        code func unused() i32 ensures result == 3 { for {} prove true; return 3; }
+        code func stuck() i32 { var x = 0; for { x = 1; } return x; }
+        code func zero() i32 ensures result == 0 { var x = 0; for i in 1..1 { x = 3; } return x; }
+        code func one() i32 ensures result == 1 {
+            var x = 0; for i in 2147483647..=2147483647 { x++; } return x;
+        }
+        func spin() i32 { for {} }
+    )");
+    CHECK(paths.parsed.ok() && paths.sema.ok() && !paths.facts.hasErrors());
+    const auto& functions = paths.parsed.program.functions;
+    CHECK(paths.facts.obligations.at(1).status == ObligationStatus::RuntimeRequired);
+    CHECK(paths.facts.obligations.at(1).dependencyOrigins & FactOrigin::Conditional);
+    CHECK(paths.facts.stmtReachable.at(functions[1].body->statements.back().get()));
+    CHECK(!paths.facts.stmtReachable.at(functions[2].body->statements.back().get()));
+    CHECK(!paths.facts.functionReturnValues.contains(&functions[2]));
+    CHECK(!paths.facts.functionReturnValues.contains(&functions[5]));
+}
+
 void testMissingBindingsAndFallback() {
     auto a = AbstractState::reachable();
     auto b = AbstractState::reachable();
@@ -993,6 +1072,7 @@ void testLoopFixpointWideningNarrowingAndContracts() {
 }  // namespace
 
 int main() {
+    testDeferredFacts();
     testMissingBindingsAndFallback();
     testConstantsAndCheckedParam();
     testAssignmentInvalidationSnapshotAndShadowing();

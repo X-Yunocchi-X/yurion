@@ -27,6 +27,7 @@ struct ControlStep {
     std::optional<ControlId> alternative;
     // Required on reaching this position, independently of subsequent data uses.
     bool requiredOnReach = false;
+    const IfStmt* branch = nullptr; // Null for expression-level short circuit.
 };
 
 struct ControlRecord {
@@ -102,6 +103,9 @@ struct ComputationNode {
     std::vector<ConditionalInput> alternatives;
     std::optional<LoopId> loop;
     std::optional<BinaryOp> comparison;
+    // Facts apply at this prefix of control.steps, in this region/iteration only.
+    std::size_t position = 0;
+    std::optional<SafetyResult> localSafety;
 };
 
 struct CodeCall {
@@ -110,6 +114,18 @@ struct CodeCall {
     std::vector<ComputationId> arguments;
     // Interpret the shared body in this call's context, including its guarded uses.
     std::unordered_map<ComputationId, ComputationId> actualForParameter;
+    // Ordered at construction of this expression, before any parameter demand.
+    std::vector<ComputationId> eagerInputs;
+    // Instantiate these guarded proofs through this call's actualForParameter map.
+    std::vector<ObligationId> postconditions;
+};
+
+struct CodeProofSite {
+    ControlId control;
+    std::size_t offset;
+    // Return version, call instance or predicate (including its guarded inputs).
+    std::optional<ComputationId> computation;
+    FactOriginMask origins;
 };
 
 struct CodeObligation {
@@ -122,6 +138,8 @@ struct CodeObligation {
     // Imported for inspection only. Missing evidence must never authorize elision.
     std::optional<ObligationStatus> reportedStatus;
     ControlId control = 0;
+    std::size_t position = 0;
+    std::vector<CodeProofSite> sites;
 };
 
 enum class RegionKind { Ordinary, CodeFunction, CodeBlock, DeferredInitializer };
@@ -175,7 +193,7 @@ struct CodeDemandOptions {
 
 enum class CodeDemandStatus { Complete, Incomplete, Error };
 
-enum class CodeVerification { NotChecked, Pending, Failed };
+enum class CodeVerification { NotChecked, Pending, Failed, Verified };
 enum class CodeLowering { Unsupported };
 
 struct CodeDemandResult {

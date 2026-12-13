@@ -1,4 +1,5 @@
 #include "fact_analysis.hpp"
+#include "code_demand.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -402,8 +403,15 @@ MathInt clampMathInt(const MathInt& val, const MathInt& lo, const MathInt& hi) {
 
 class FactAnalyzer {
 public:
-    FactAnalyzer(const Program& program, const SemaResult& sema, LoopAnalysisBudget budget)
-        : program_(program), sema_(sema), budget_(budget) {}
+    FactAnalyzer(const Program& program, const SemaResult& sema, LoopAnalysisBudget budget,
+                 const CodeDemandGraph& demand)
+        : program_(program), sema_(sema), budget_(budget), demand_(demand) {
+        for (LoopId i = 0; i < demand.loops.size(); ++i)
+            loops_.emplace(demand.loops[i].statement, i);
+        for (const auto& control : demand.controls)
+            for (const auto& step : control.steps)
+                if (step.branch && !step.requiredOnReach) optionalBranches_.insert(step.branch);
+    }
 
     FactAnalysisResult run() {
         const std::size_t n = sema_.functions.size();
@@ -463,6 +471,9 @@ public:
             }
         }
 
+        result_.analyzedFunctions = program_.functions.data();
+        result_.analyzedFunctionCount = program_.functions.size();
+        result_.recordedObligations = result_.obligations.size();
         return std::move(result_);
     }
 
@@ -727,11 +738,11 @@ private:
         const AbstractState& state,
         bool recordFacts) {
         if (!state.isReachable()) {
-            return {ProofResult::Proven, FactOrigin::None};
+            return {ProofResult::Unknown, FactOrigin::None};
         }
         const ExprEval eval =
             analyzeExpr(predicate, state, ArithmeticMode::ExactMath, recordFacts);
-        if (!eval.contractExprValid) {
+        if (!eval.contractExprValid || (eval.origins & FactOrigin::Conditional)) {
             return {ProofResult::Unknown, eval.origins};
         }
         if (!eval.value.isBool()) {
@@ -749,8 +760,10 @@ private:
         const FunctionInfo& fnInfo = sema_.functions[fnIndex];
 
         currentFn_ = &fn;
+        const auto diagnosticsBefore = result_.diagnostics.size();
         currentFnIndex_ = fnIndex;
         currentFnEnsuresOk_ = true;
+        conditionalFunction_ = false;
         currentFnEnsuresOrigins_ = FactOrigin::None;
         currentReturnAccumulator_.reset();
         inCodeBlockDepth_ = fn.isCode ? 1 : 0;
@@ -783,6 +796,7 @@ private:
 
         if (fn.body) {
             state = analyzeBlock(*fn.body, std::move(state));
+            result_.normalFallthrough[&fn] = state.isReachable();
 
             // For void functions with `ensures` that fall through normally at end of body.
             if (fnInfo.returnType == Type::Void && state.isReachable()) {
@@ -794,7 +808,11 @@ private:
             result_.functionReturnValues.emplace(&fn, *currentReturnAccumulator_);
         }
 
-        const bool verified = currentFnEnsuresOk_ && !inCyclicScc_[fnIndex];
+        if (conditionalFunction_ || !currentReturnAccumulator_)
+            conditionalFunctions_.insert(&fn);
+        const bool verified = currentFnEnsuresOk_ && !inCyclicScc_[fnIndex] &&
+            std::none_of(result_.diagnostics.begin() + diagnosticsBefore, result_.diagnostics.end(),
+                         [](const auto& d) { return d.kind == FactDiagnosticKind::Error; });
         ensuresDependencyOrigins_[fnIndex] = currentFnEnsuresOrigins_;
         result_.functionEnsuresOrigins[&fn] = currentFnEnsuresOrigins_;
         inCodeBlockDepth_ = 0;
@@ -929,6 +947,10 @@ private:
     }
 
     AbstractState analyzeContractStmt(const ContractStmt& stmt, AbstractState state) {
+        if (stmt.kind != ContractStmtKind::Prove && commitResults_)
+            conditionalFunction_ = true;
+        if (stmt.kind == ContractStmtKind::Trustme && !conditionalBlocks_.empty())
+            conditionalBlocks_.back() = true;
         const auto [proof, depOrigins] =
             evaluateContractPredicate(*stmt.predicate, state, /*recordFacts=*/true);
 
@@ -978,8 +1000,8 @@ private:
                     return state;
                 }
                 if (proof == ProofResult::Disproven) {
-                    if (!codeBlockHasRuntimeAssert_.empty()) {
-                        codeBlockHasRuntimeAssert_.back() = true;
+                    if (!conditionalBlocks_.empty()) {
+                        conditionalBlocks_.back() = true;
                     }
                     addObligation(VerificationObligation{
                         ObligationKind::AssertCheck,
@@ -995,8 +1017,8 @@ private:
                 }
 
                 // Unknown: runtime check required; establish facts only on successful continuation.
-                if (!codeBlockHasRuntimeAssert_.empty()) {
-                    codeBlockHasRuntimeAssert_.back() = true;
+                if (!conditionalBlocks_.empty()) {
+                    conditionalBlocks_.back() = true;
                 }
                 addObligation(VerificationObligation{
                     ObligationKind::AssertCheck,
@@ -1008,6 +1030,7 @@ private:
                     depOrigins,
                     stmt.offset,
                 });
+                if (depOrigins & FactOrigin::Conditional) return state;
                 return refineCondition(state,
                                        *stmt.predicate,
                                        /*assumeTrue=*/true,
@@ -1045,6 +1068,7 @@ private:
                     depOrigins,
                     stmt.offset,
                 });
+                if (depOrigins & FactOrigin::Conditional) return state;
                 return refineCondition(state,
                                        *stmt.predicate,
                                        /*assumeTrue=*/true,
@@ -1081,8 +1105,7 @@ private:
         }
 
         const bool entersCodeRegion = decl.isCode;
-        const bool isCodeContextLet =
-            decl.isCode || (decl.kind == VarDeclKind::Let && inCodeBlockDepth_ > 0);
+        const bool deferred = decl.isCode || inCodeBlockDepth_ > 0;
         if (entersCodeRegion) {
             ++inCodeBlockDepth_;
         }
@@ -1095,14 +1118,15 @@ private:
             --inCodeBlockDepth_;
         }
 
-        if (isCodeContextLet) {
+        if (deferred) {
             // Preserve pre-binding state so undemanded Code bindings cannot leak
             // unreachability or internal assert/trustme facts to outer statements.
             AbstractState nextState = preCodeState;
             if (!initEval.value.isBottom()) {
                 nextState.set(symId, std::move(initEval.value), initEval.origins);
             } else {
-                nextState.set(symId, AbstractState::topForType(sym.baseType), FactOrigin::Type);
+                nextState.set(symId, AbstractState::topForType(sym.baseType),
+                              initEval.origins | FactOrigin::Conditional);
             }
             return nextState;
         }
@@ -1134,7 +1158,7 @@ private:
         }
 
         const TrackedValue curTracked = rhsEval.state.getTracked(symId, sym.baseType);
-        const FactOriginMask mergedOrigins = curTracked.origins | rhsEval.origins | FactOrigin::Derived;
+        FactOriginMask mergedOrigins = curTracked.origins | rhsEval.origins | FactOrigin::Derived;
         if (!curTracked.value.isInt() || !rhsEval.value.isInt()) {
             recordStmtSafety(stmt, SafetyResult::Unknown);
             rhsEval.state.set(symId, AbstractState::topForType(sym.baseType), mergedOrigins);
@@ -1160,6 +1184,7 @@ private:
             case AssignOp::ShlAssign:
             case AssignOp::ShrAssign:
                 recordStmtSafety(stmt, SafetyResult::Unknown);
+                if (inCodeBlockDepth_) mergedOrigins |= FactOrigin::Conditional;
                 rhsEval.state.set(symId, AbstractValue::fromInt(IntInterval::i32Full()), mergedOrigins);
                 return std::move(rhsEval.state);
             case AssignOp::BitAndAssign:
@@ -1173,13 +1198,13 @@ private:
 
         if (checked.has_value()) {
             recordStmtSafety(stmt, checked->safety);
+            if (inCodeBlockDepth_ && checked->safety != SafetyResult::ProvenSafe) {
+                rhsEval.state.set(symId, AbstractState::topForType(sym.baseType),
+                                  mergedOrigins | FactOrigin::Conditional);
+                return std::move(rhsEval.state);
+            }
             if (checked->safety == SafetyResult::ProvenFailure) {
-                if (inCodeBlockDepth_ == 0) {
-                    rhsEval.state.setUnreachable();
-                } else {
-                    rhsEval.state.set(
-                        symId, AbstractValue::fromInt(IntInterval::i32Full()), mergedOrigins);
-                }
+                rhsEval.state.setUnreachable();
                 return std::move(rhsEval.state);
             }
             rhsEval.state.set(
@@ -1201,12 +1226,13 @@ private:
                                              ? checkedAdd(curTracked.value.asInt(), IntInterval::constant(1))
                                              : checkedSub(curTracked.value.asInt(), IntInterval::constant(1));
         recordStmtSafety(stmt, checked.safety);
+        if (inCodeBlockDepth_ && checked.safety != SafetyResult::ProvenSafe) {
+            state.set(symId, AbstractState::topForType(Type::I32),
+                      mergedOrigins | FactOrigin::Conditional);
+            return state;
+        }
         if (checked.safety == SafetyResult::ProvenFailure) {
-            if (inCodeBlockDepth_ == 0) {
-                state.setUnreachable();
-            } else {
-                state.set(symId, AbstractValue::fromInt(IntInterval::i32Full()), mergedOrigins);
-            }
+            state.setUnreachable();
             return state;
         }
         state.set(symId, AbstractValue::fromInt(checked.normalResultRange), mergedOrigins);
@@ -1295,7 +1321,30 @@ private:
             }
         }
 
-        return AbstractState::join(thenOut, elseOut);
+        auto merged = AbstractState::join(thenOut, elseOut);
+        const bool optional = inCodeBlockDepth_ && optionalBranches_.contains(&stmt);
+        if (optional || (branchOrigins & FactOrigin::Conditional)) {
+            if ((branchOrigins & FactOrigin::Conditional) && !conditionalBlocks_.empty())
+                conditionalBlocks_.back() = true;
+            // An optional branch can define new versions but cannot establish
+            // assumptions about unrelated entry versions on the bypass path.
+            auto out = optional ? condEval.state : merged;
+            std::unordered_set<SymbolId> writes;
+            collectModifiedSymbols(stmt, writes);
+            for (auto id : writes) {
+                auto type = sema_.symbols[id].baseType;
+                auto value = merged.getTracked(id, type);
+                // Even identical constants require successful arm selection.
+                if (!merged.isReachable() || (branchOrigins & FactOrigin::Conditional) ||
+                    (optional && (value.origins & FactOrigin::Trusted))) {
+                    value = {AbstractState::topForType(type),
+                             value.origins | branchOrigins | FactOrigin::Conditional};
+                }
+                out.setTracked(id, std::move(value));
+            }
+            return out;
+        }
+        return merged;
     }
 
     AbstractState havocModifiedInBody(const Stmt& body, AbstractState state) const {
@@ -1346,7 +1395,8 @@ private:
         const FactOriginMask allOrigins = FactOrigin::Type | FactOrigin::Constant |
                                           FactOrigin::Derived | FactOrigin::Branch |
                                           FactOrigin::Requires | FactOrigin::Ensures |
-                                          FactOrigin::Assert | FactOrigin::Trusted;
+                                          FactOrigin::Assert | FactOrigin::Trusted |
+                                          FactOrigin::Conditional;
         for (const SymbolId id : modified) {
             const SymbolInfo& sym = sema_.symbols[id];
             fallback.set(id, AbstractState::topForType(sym.baseType), allOrigins);
@@ -1412,6 +1462,59 @@ private:
         return head;
     }
 
+    // Only strict data edges on a guaranteed continuation can rule out bypass.
+    // A merge, a guarded use or a possible parameter demand is insufficient.
+    bool mustRun(const LoopRecord& loop) const {
+        if (!loop.bypass) return true;
+        std::vector<ComputationId> work;
+        for (auto next = loop.bypass; next; next = demand_.controls[*next].next) {
+            const auto& block = demand_.controls[*next];
+            for (const auto& step : block.steps) {
+                if (!step.requiredOnReach) continue;
+                if (step.kind == StepKind::Return) {
+                    auto value = demand_.regions[block.region].returns[step.index].value;
+                    if (value) work.push_back(*value);
+                } else if (step.kind == StepKind::Check) {
+                    work.push_back(*demand_.obligations[step.index].predicateNode);
+                } else {
+                    return false;
+                }
+                std::unordered_set<ComputationId> seen;
+                while (!work.empty()) {
+                    auto id = work.back();
+                    work.pop_back();
+                    if (!seen.insert(id).second) continue;
+                    const auto& node = demand_.nodes[id];
+                    if (node.kind == ComputationKind::LoopExit &&
+                        node.loop == loops_.at(loop.statement)) return true;
+                    work.insert(work.end(), node.inputs.begin(), node.inputs.end());
+                }
+                if (step.kind == StepKind::Return) return false;
+            }
+        }
+        return false;
+    }
+
+    AbstractState conditionalExit(const Stmt& stmt, const AbstractState& entry,
+                                  AbstractState exit) {
+        if (!inCodeBlockDepth_) return exit;
+        const auto& loop = demand_.loops.at(loops_.at(&stmt));
+        if (commitResults_ && demand_.ifRequested.loops[loops_.at(&stmt)]) {
+            conditionalFunction_ = true;
+            if (!conditionalBlocks_.empty()) conditionalBlocks_.back() = true;
+        }
+        if (mustRun(loop)) return exit;
+        // No guaranteed condition evaluation. In particular a false test cannot
+        // narrow an unrelated outer binding on a bypass path.
+        auto out = entry;
+        for (const auto& carried : loop.carried) {
+            auto type = sema_.symbols[carried.symbol].baseType;
+            out.set(carried.symbol, AbstractState::topForType(type),
+                    entry.getOrigins(carried.symbol, type) | FactOrigin::Conditional);
+        }
+        return out;
+    }
+
     AbstractState analyzeForCond(const ForCondStmt& stmt, AbstractState entryState) {
         auto evalCondAndBody = [&](const AbstractState& h) -> AbstractState {
             // Full condition evaluation (Checked arithmetic + short-circuit semantics).
@@ -1464,7 +1567,13 @@ private:
             markSubtreeUnreachable(*stmt.body);
         }
 
-        return exitState;
+        if (inCodeBlockDepth_ && (finalCond.origins & FactOrigin::Conditional)) {
+            for (const auto& carried : demand_.loops.at(loops_.at(&stmt)).carried) {
+                auto type = sema_.symbols[carried.symbol].baseType;
+                exitState.set(carried.symbol, AbstractState::topForType(type), finalCond.origins);
+            }
+        }
+        return conditionalExit(stmt, entryState, std::move(exitState));
     }
 
     AbstractState analyzeForIn(const ForInStmt& stmt, AbstractState state) {
@@ -1495,7 +1604,8 @@ private:
         const ProofResult emptyProof = range->isInclusive
                                            ? proveGreater(startIv, endIv)
                                            : proveGreaterEqual(startIv, endIv);
-        if (emptyProof == ProofResult::Proven) {
+        if (emptyProof == ProofResult::Proven &&
+            !((startEval.origins | endEval.origins) & FactOrigin::Conditional)) {
             markSubtreeUnreachable(*stmt.body);
             return std::move(endEval.state);
         }
@@ -1526,14 +1636,38 @@ private:
         };
 
         // 1) Solve verified post-fixpoint head state in DryRun mode.
-        AbstractState headState = solveLoopHeadFixpoint(*stmt.body, entryState, transferBody);
+        const bool single = inCodeBlockDepth_ && startIv.isConstant() && endIv.isConstant() &&
+                            upperBound && startIv.lower() == upperBound;
+        AbstractState headState = single ? entryState :
+            solveLoopHeadFixpoint(*stmt.body, entryState, transferBody);
 
         // 2) Final verification pass under stable head state.
         AbstractState finalBodyEntry = headState;
         if (loopSymIt != sema_.loopVarSymbols.end()) {
             finalBodyEntry.set(loopSymIt->second, AbstractValue::fromInt(iterRange), iterOrigins);
         }
-        (void)analyzeBlock(*stmt.body, std::move(finalBodyEntry));
+        auto bodyExit = analyzeBlock(*stmt.body, std::move(finalBodyEntry));
+        if (inCodeBlockDepth_) {
+            if (loopSymIt != sema_.loopVarSymbols.end()) bodyExit.clear(loopSymIt->second);
+            auto exit = emptyProof == ProofResult::Disproven
+                            ? bodyExit : AbstractState::join(entryState, bodyExit);
+            const auto& loop = demand_.loops.at(loops_.at(&stmt));
+            if (iterOrigins & FactOrigin::Conditional) {
+                for (const auto& carried : loop.carried) {
+                    auto type = sema_.symbols[carried.symbol].baseType;
+                    exit.set(carried.symbol, AbstractState::topForType(type), iterOrigins);
+                }
+            }
+            if (!loop.bypass) return exit;
+            // Only the computed versions can depend on this optional loop.
+            auto out = entryState;
+            for (const auto& carried : loop.carried) {
+                auto type = sema_.symbols[carried.symbol].baseType;
+                if (exit.isReachable()) out.setTracked(carried.symbol, exit.getTracked(carried.symbol, type));
+                else out.set(carried.symbol, AbstractState::topForType(type), FactOrigin::Conditional);
+            }
+            return out;
+        }
 
         if (loopSymIt != sema_.loopVarSymbols.end()) {
             headState.clear(loopSymIt->second);
@@ -1549,8 +1683,7 @@ private:
 
         const AbstractState headState = solveLoopHeadFixpoint(*stmt.body, entryState, transferBody);
         (void)analyzeBlock(*stmt.body, headState);
-        // Without `break`, control cannot fall through past an infinite loop.
-        return AbstractState::unreachable();
+        return conditionalExit(stmt, entryState, AbstractState::unreachable());
     }
 
     // ------------------------------------------------------------------------
@@ -1561,6 +1694,26 @@ private:
                          AbstractState state,
                          ArithmeticMode mode,
                          bool recordFacts = true) {
+        if (mode != ArithmeticMode::CheckedFixedWidth || (!inCodeBlockDepth_ && !exprInCodeContext(expr)))
+            return evaluateExpr(expr, std::move(state), mode, recordFacts);
+
+        // A deferred value has no effect on the reachability of its creator.
+        // Keep local safety and normal ranges in the checked result table only.
+        auto eval = evaluateExpr(expr, state, mode, recordFacts);
+        eval.state = std::move(state);
+        if (eval.value.isBottom() || (eval.origins & FactOrigin::Conditional)) {
+            eval.value = AbstractState::topForType(exprBaseType(expr));
+            eval.origins |= FactOrigin::Conditional;
+            if (recordFacts && commitResults_) {
+                conditionalFunction_ = true;
+                recordExprValue(expr, eval.value, eval.origins);
+            }
+        }
+        return eval;
+    }
+
+    ExprEval evaluateExpr(const Expr& expr, AbstractState state,
+                          ArithmeticMode mode, bool recordFacts) {
         const Type baseType = exprBaseType(expr);
         if (!state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(baseType), FactOrigin::None, std::move(state)};
@@ -1682,7 +1835,7 @@ private:
                             opEval.contractExprValid};
         }
 
-        const FactOriginMask orig = opEval.origins | FactOrigin::Derived;
+        FactOriginMask orig = opEval.origins | FactOrigin::Derived;
         switch (expr.op) {
             case UnaryOp::Plus:
                 if (recordFacts) recordExprValue(expr, opEval.value, opEval.origins);
@@ -1696,6 +1849,8 @@ private:
                     return ExprEval{val, orig, std::move(opEval.state), opEval.contractExprValid};
                 }
                 const CheckedIntResult checked = checkedNeg(iv);
+                if (inCodeBlockDepth_ && checked.safety != SafetyResult::ProvenSafe)
+                    orig |= FactOrigin::Conditional;
                 if (recordFacts) recordCheckedResult(expr, checked);
                 const AbstractValue val = AbstractValue::fromInt(checked.normalResultRange);
                 if (recordFacts) recordExprValue(expr, val, orig);
@@ -1853,7 +2008,7 @@ private:
                             lhsEval.contractExprValid && rhsEval.contractExprValid};
         }
 
-        const FactOriginMask orig = lhsEval.origins | rhsEval.origins | FactOrigin::Derived;
+        FactOriginMask orig = lhsEval.origins | rhsEval.origins | FactOrigin::Derived;
         const bool bothValid = lhsEval.contractExprValid && rhsEval.contractExprValid;
         switch (expr.op) {
             case BinaryOp::Add:
@@ -1873,6 +2028,8 @@ private:
                 const CheckedIntResult checked = (expr.op == BinaryOp::Add)   ? checkedAdd(l, r)
                                                  : (expr.op == BinaryOp::Sub) ? checkedSub(l, r)
                                                                               : checkedMul(l, r);
+                if (inCodeBlockDepth_ && checked.safety != SafetyResult::ProvenSafe)
+                    orig |= FactOrigin::Conditional;
                 if (recordFacts) recordCheckedResult(expr, checked);
                 const AbstractValue val = AbstractValue::fromInt(checked.normalResultRange);
                 if (recordFacts) recordExprValue(expr, val, orig);
@@ -1898,6 +2055,7 @@ private:
                     return ExprEval{val, orig, std::move(rhsEval.state), false};
                 }
                 if (recordFacts) recordExprSafety(expr, SafetyResult::Unknown);
+                if (inCodeBlockDepth_) orig |= FactOrigin::Conditional;
                 const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
                 if (recordFacts) recordExprValue(expr, val, orig);
                 return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
@@ -2115,13 +2273,16 @@ private:
         }
 
         // Verify all callee `requires` preconditions at the call site.
-        if (recordFacts && calleeDecl) {
+        bool preconditionsHold = true;
+        if (calleeDecl) {
             for (const ContractClause& clause : calleeDecl->contracts) {
                 if (clause.kind != ContractClauseKind::Requires) {
                     continue;
                 }
                 const auto [proof, depOrigins] = evaluateContractPredicate(
                     *clause.predicate, calleeState, /*recordFacts=*/false);
+                preconditionsHold &= proof == ProofResult::Proven;
+                if (!recordFacts) continue;
                 if (proof == ProofResult::Proven) {
                     addObligation(VerificationObligation{
                         ObligationKind::RequiresCheck,
@@ -2130,7 +2291,7 @@ private:
                         nullptr,
                         &call,
                         currentFn_,
-                        depOrigins | allArgOrigins,
+                        depOrigins,
                         call.offset,
                     });
                 } else {
@@ -2141,7 +2302,7 @@ private:
                         nullptr,
                         &call,
                         currentFn_,
-                        depOrigins | allArgOrigins,
+                        depOrigins,
                         call.offset,
                     });
                     addDiagnostic(FactDiagnosticKind::Error,
@@ -2153,6 +2314,15 @@ private:
         }
 
         // Propagate callee `ensures` ONLY if verified and not part of an unverified cycle.
+        if (calleeInfo.isCode) {
+            const auto& summary = demand_.functions.at(calleeIdx);
+            allArgOrigins = FactOrigin::None;
+            for (std::size_t i = 0; i < paramCount; ++i)
+                if (summary.mayDemandParameter[i]) allArgOrigins |= argValues[i].origins;
+            if (!sema_.materializedExprs.contains(&call) && conditionalFunctions_.contains(calleeDecl))
+                allArgOrigins |= FactOrigin::Conditional;
+        }
+        if (!preconditionsHold) allArgOrigins |= FactOrigin::Conditional;
         TrackedValue retTracked{
             (retType == Type::Void) ? AbstractValue::fromInt(IntInterval::top())
                                     : AbstractState::topForType(retType),
@@ -2160,7 +2330,7 @@ private:
         };
 
         if (retType != Type::Void && calleeDecl && ensuresVerified_[calleeIdx] &&
-            !inCyclicScc_[calleeIdx]) {
+            !inCyclicScc_[calleeIdx] && !(allArgOrigins & FactOrigin::Conditional)) {
             const auto resSymIt = sema_.ensuresResultSymbols.find(calleeDecl);
             if (resSymIt != sema_.ensuresResultSymbols.end()) {
                 const FactOriginMask propagatedOrigins =
@@ -2194,22 +2364,22 @@ private:
 
         ++inCodeBlockDepth_;
         codeBlockReturnAccumulators_.emplace_back();
-        codeBlockHasRuntimeAssert_.push_back(false);
+        conditionalBlocks_.push_back(false);
 
         (void)analyzeBlock(*expr.body, outerState);
 
         std::optional<TrackedValue> retVal = codeBlockReturnAccumulators_.back();
-        const bool hasRuntimeAssert = codeBlockHasRuntimeAssert_.back();
+        const bool conditional = conditionalBlocks_.back();
         codeBlockReturnAccumulators_.pop_back();
-        codeBlockHasRuntimeAssert_.pop_back();
+        conditionalBlocks_.pop_back();
         --inCodeBlockDepth_;
 
-        // If the Code block contains an unexecuted runtime `assert`, do NOT export
-        // post-assert-narrowed facts as unconditional facts outside the block.
+        // A dormant region cannot establish its internal checks or completion.
         const TrackedValue resultVal =
-            (!hasRuntimeAssert && retVal.has_value())
+            (!conditional && retVal.has_value())
                 ? *retVal
-                : TrackedValue{AbstractState::topForType(retType), FactOrigin::Type};
+                : TrackedValue{AbstractState::topForType(retType),
+                               FactOrigin::Type | FactOrigin::Conditional};
         recordExprValue(expr, resultVal.value, resultVal.origins);
         return ExprEval{resultVal.value, resultVal.origins, std::move(outerState), true};
     }
@@ -2411,7 +2581,7 @@ private:
                                   bool assumeTrue,
                                   ArithmeticMode mode,
                                   FactOriginMask addedOrigins) {
-        if (!state.isReachable()) {
+        if (!state.isReachable() || (addedOrigins & FactOrigin::Conditional)) {
             return state;
         }
 
@@ -2572,6 +2742,11 @@ private:
     const Program& program_;
     const SemaResult& sema_;
     LoopAnalysisBudget budget_;
+    const CodeDemandGraph& demand_;
+    std::unordered_map<const Stmt*, LoopId> loops_;
+    std::unordered_set<const IfStmt*> optionalBranches_;
+    bool conditionalFunction_ = false;
+    std::unordered_set<const FunctionDecl*> conditionalFunctions_;
     FactAnalysisResult result_;
     bool commitResults_ = true;
 
@@ -2586,7 +2761,7 @@ private:
     FactOriginMask currentFnEnsuresOrigins_ = FactOrigin::None;
     std::optional<AbstractValue> currentReturnAccumulator_;
     std::vector<std::optional<TrackedValue>> codeBlockReturnAccumulators_;
-    std::vector<bool> codeBlockHasRuntimeAssert_;
+    std::vector<bool> conditionalBlocks_;
     int inCodeBlockDepth_ = 0;
 };
 
@@ -2613,7 +2788,13 @@ FactAnalysisResult analyzeFacts(const ParseResult& parseResult,
         return result;
     }
 
-    FactAnalyzer analyzer(parseResult.program, semaResult, budget);
+    auto structure = buildCodeDemandStructure(parseResult, semaResult);
+    if (!structure.graph) {
+        result.diagnostics.push_back({FactDiagnosticKind::Error, structure.diagnostic,
+                                      structure.offset});
+        return result;
+    }
+    FactAnalyzer analyzer(parseResult.program, semaResult, budget, *structure.graph);
     try {
         return analyzer.run();
     } catch (const FactDiagnostic& failure) {

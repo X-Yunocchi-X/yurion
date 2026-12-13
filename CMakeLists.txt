@@ -125,7 +125,7 @@ set_target_properties(abstract_value_tests PROPERTIES
 
 target_link_libraries(abstract_value_tests PRIVATE yurion_abstract_value)
 
-add_library(yurion_fact_analysis STATIC src/fact_analysis.cpp)
+add_library(yurion_fact_analysis STATIC src/fact_analysis.cpp src/code_demand.cpp)
 
 set_target_properties(yurion_fact_analysis PROPERTIES
     CXX_STANDARD 20
@@ -175,12 +175,11 @@ else()
     message(WARNING "LLVM lli or opt unavailable; skipping CodeGen execution tests")
 endif()
 
-add_library(yurion_code_demand STATIC src/code_demand.cpp)
-target_link_libraries(yurion_code_demand PUBLIC yurion_fact_analysis)
+add_library(yurion_code_demand ALIAS yurion_fact_analysis)
 
 add_executable(code_demand_tests tests/code_demand_tests.cpp)
 target_link_libraries(code_demand_tests PRIVATE yurion_code_demand)
-set_target_properties(yurion_code_demand code_demand_tests PROPERTIES
+set_target_properties(code_demand_tests PROPERTIES
     CXX_STANDARD 20
     CXX_STANDARD_REQUIRED ON
     CXX_EXTENSIONS OFF
