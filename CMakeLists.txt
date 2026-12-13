@@ -125,8 +125,32 @@ set_target_properties(abstract_value_tests PROPERTIES
 
 target_link_libraries(abstract_value_tests PRIVATE yurion_abstract_value)
 
+add_library(yurion_fact_analysis STATIC src/fact_analysis.cpp)
+
+set_target_properties(yurion_fact_analysis PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(yurion_fact_analysis PUBLIC
+    yurion_sema
+    yurion_abstract_value
+)
+
+add_executable(fact_analysis_tests tests/fact_analysis_tests.cpp)
+
+set_target_properties(fact_analysis_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_link_libraries(fact_analysis_tests PRIVATE yurion_fact_analysis)
+
 enable_testing()
 add_test(NAME yurion_lexer_tests COMMAND lexer_tests)
 add_test(NAME yurion_parser_tests COMMAND parser_tests)
 add_test(NAME yurion_sema_tests COMMAND sema_tests)
 add_test(NAME yurion_abstract_value_tests COMMAND abstract_value_tests)
+add_test(NAME yurion_fact_analysis_tests COMMAND fact_analysis_tests)
