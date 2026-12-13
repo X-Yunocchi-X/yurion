@@ -140,6 +140,7 @@ struct FactAnalysisResult {
 
     std::unordered_map<const FunctionDecl*, AbstractValue> functionReturnValues;
     std::unordered_map<const FunctionDecl*, bool> ensuresVerified;
+    std::unordered_map<const FunctionDecl*, FactOriginMask> functionEnsuresOrigins;
 
     bool hasErrors() const;
 };

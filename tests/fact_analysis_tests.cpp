@@ -685,6 +685,67 @@ void testClampBoundsCyclicContractsAndCodeObligations() {
     }
 }
 
+void testContractSoundnessFixes() {
+    // 1) ExactMath literal exceeding MathInt budget (>512 bits) must NOT degrade to i32Full.
+    {
+        const std::string huge(200, '9');  // 10^200 - 1 >> 2^512
+        Pipeline p("func f() i32 { prove " + huge + " <= 2147483647; return 0; }");
+        CHECK(p.parsed.ok() && p.sema.ok() && p.facts.hasErrors());
+    }
+
+    // 2) Undefined/unsupported contract ops must NOT be absorbed by `* 0` into a false proof.
+    {
+        Pipeline pDivZero("func f() i32 { prove (1 / 0) * 0 == 0; return 0; }");
+        CHECK(pDivZero.parsed.ok() && pDivZero.sema.ok() && pDivZero.facts.hasErrors());
+
+        Pipeline pNormalCall(
+            "func sideEffect(x: i32) i32 { return x; }\n"
+            "func f(x: i32) i32 { prove sideEffect(x) * 0 == 0; return 0; }\n");
+        CHECK(pNormalCall.parsed.ok() && pNormalCall.sema.ok() && pNormalCall.facts.hasErrors());
+    }
+
+    // 3) Callee's internal `trustme` dependency must propagate through `ensures` to callers.
+    {
+        Pipeline p(
+            "code func trustedHelper(x: i32) i32\n"
+            "    ensures result in 0..=100\n"
+            "{\n"
+            "    trustme x in 0..=100;\n"
+            "    return x;\n"
+            "}\n"
+            "export func caller(a: i32) i32 {\n"
+            "    let v = trustedHelper(a);\n"
+            "    let w = v + 1;\n"
+            "    return w;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && !p.facts.hasErrors());
+        const auto& helperFn = p.parsed.program.functions[0];
+        const auto& callerFn = p.parsed.program.functions[1];
+        CHECK((p.facts.functionEnsuresOrigins.at(&helperFn) & FactOrigin::Trusted) != 0);
+
+        const auto* vDecl = dynamic_cast<const VarDeclStmt*>(callerFn.body->statements[0].get());
+        const auto* wDecl = dynamic_cast<const VarDeclStmt*>(callerFn.body->statements[1].get());
+        CHECK(vDecl && (p.facts.exprOrigins.at(vDecl->initializer.get()) & FactOrigin::Trusted) != 0);
+        CHECK(wDecl && (p.facts.exprOrigins.at(wDecl->initializer.get()) & FactOrigin::Trusted) != 0);
+        CHECK(wDecl && p.facts.exprSafety.at(wDecl->initializer.get()) == SafetyResult::ProvenSafe);
+    }
+
+    // 4) Facts depending on an unexecuted runtime `assert` inside an undemanded Code block
+    //    must NOT be treated as unconditional facts outside the block.
+    {
+        Pipeline p(
+            "func f(x: i32) i32 {\n"
+            "    code let task = {\n"
+            "        assert x in 0..100;\n"
+            "        return x * 2;\n"
+            "    };\n"
+            "    prove task in 0..=198;\n"
+            "    return 0;\n"
+            "}\n");
+        CHECK(p.parsed.ok() && p.sema.ok() && p.facts.hasErrors());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -698,6 +759,7 @@ int main() {
     testInterproceduralRequiresEnsuresAndForwardCalls();
     testAssertTrustmeProvenanceAndExactMath();
     testClampBoundsCyclicContractsAndCodeObligations();
+    testContractSoundnessFixes();
 
     if (gFailures != 0) {
         std::cerr << "fact_analysis_tests failed with " << gFailures << " failure(s).\n";

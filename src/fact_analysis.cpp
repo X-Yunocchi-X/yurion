@@ -167,6 +167,9 @@ struct ExprEval {
     AbstractValue value;
     FactOriginMask origins = FactOrigin::None;
     AbstractState state;
+    // False if an unsupported, undefined, or budget-exceeded subexpression was
+    // encountered in ExactMath mode; prevents false proofs such as `(1 / 0) * 0 == 0`.
+    bool contractExprValid = true;
 };
 
 BinaryOp flipComparison(BinaryOp op) {
@@ -264,6 +267,7 @@ public:
         const std::size_t n = sema_.functions.size();
         fnDecls_.assign(n, nullptr);
         ensuresVerified_.assign(n, false);
+        ensuresDependencyOrigins_.assign(n, FactOrigin::None);
         inCyclicScc_.assign(n, false);
 
         for (const FunctionDecl& fn : program_.functions) {
@@ -571,6 +575,9 @@ private:
         }
         const ExprEval eval =
             analyzeExpr(predicate, state, ArithmeticMode::ExactMath, recordFacts);
+        if (!eval.contractExprValid) {
+            return {ProofResult::Unknown, eval.origins};
+        }
         if (!eval.value.isBool()) {
             return {ProofResult::Unknown, eval.origins};
         }
@@ -588,6 +595,7 @@ private:
         currentFn_ = &fn;
         currentFnIndex_ = fnIndex;
         currentFnEnsuresOk_ = true;
+        currentFnEnsuresOrigins_ = FactOrigin::None;
         currentReturnAccumulator_.reset();
         inCodeBlockDepth_ = fn.isCode ? 1 : 0;
 
@@ -631,6 +639,8 @@ private:
         }
 
         const bool verified = currentFnEnsuresOk_ && !inCyclicScc_[fnIndex];
+        ensuresDependencyOrigins_[fnIndex] = currentFnEnsuresOrigins_;
+        result_.functionEnsuresOrigins[&fn] = currentFnEnsuresOrigins_;
         inCodeBlockDepth_ = 0;
         currentFn_ = nullptr;
         return verified;
@@ -667,6 +677,7 @@ private:
                 evaluateContractPredicate(*clause.predicate, checkState, /*recordFacts=*/true);
 
             if (proof == ProofResult::Proven) {
+                currentFnEnsuresOrigins_ |= depOrigins;
                 addObligation(VerificationObligation{
                     ObligationKind::EnsuresCheck,
                     ObligationStatus::Proven,
@@ -808,6 +819,9 @@ private:
                     return state;
                 }
                 if (proof == ProofResult::Disproven) {
+                    if (!codeBlockHasRuntimeAssert_.empty()) {
+                        codeBlockHasRuntimeAssert_.back() = true;
+                    }
                     addObligation(VerificationObligation{
                         ObligationKind::AssertCheck,
                         ObligationStatus::AlwaysFails,
@@ -818,15 +832,13 @@ private:
                         depOrigins,
                         stmt.offset,
                     });
-                    if (inCodeBlockDepth_ == 0) {
-                        return AbstractState::unreachable();
-                    }
-                    // Inside a Code region without demand analysis, preserve local reachability
-                    // conservatism for outer callers while not establishing contradictory facts.
                     return AbstractState::unreachable();
                 }
 
                 // Unknown: runtime check required; establish facts only on successful continuation.
+                if (!codeBlockHasRuntimeAssert_.empty()) {
+                    codeBlockHasRuntimeAssert_.back() = true;
+                }
                 addObligation(VerificationObligation{
                     ObligationKind::AssertCheck,
                     ObligationStatus::RuntimeRequired,
@@ -1245,12 +1257,24 @@ private:
 
         if (const auto* intExpr = dynamic_cast<const IntegerExpr*>(&expr)) {
             const auto parsed = MathInt::fromDecimalString(intExpr->rawText);
-            const AbstractValue val =
-                parsed.has_value() ? AbstractValue::fromInt(IntInterval::constant(*parsed))
-                                   : AbstractValue::fromInt(IntInterval::i32Full());
-            const FactOriginMask orig = parsed.has_value() ? FactOrigin::Constant : FactOrigin::Type;
-            if (recordFacts) recordExprValue(expr, val, orig);
-            return ExprEval{val, orig, std::move(state)};
+            if (!parsed.has_value()) {
+                if (mode == ArithmeticMode::ExactMath) {
+                    if (recordFacts) {
+                        addDiagnostic(FactDiagnosticKind::Error,
+                                      "integer literal exceeds mathematical analysis bit-width budget",
+                                      expr.offset);
+                    }
+                    const AbstractValue top = AbstractValue::fromInt(IntInterval::top());
+                    if (recordFacts) recordExprValue(expr, top, FactOrigin::Type);
+                    return ExprEval{top, FactOrigin::Type, std::move(state), false};
+                }
+                const AbstractValue fallback = AbstractValue::fromInt(IntInterval::i32Full());
+                if (recordFacts) recordExprValue(expr, fallback, FactOrigin::Type);
+                return ExprEval{fallback, FactOrigin::Type, std::move(state), true};
+            }
+            const AbstractValue val = AbstractValue::fromInt(IntInterval::constant(*parsed));
+            if (recordFacts) recordExprValue(expr, val, FactOrigin::Constant);
+            return ExprEval{val, FactOrigin::Constant, std::move(state), true};
         }
 
         if (const auto* boolExpr = dynamic_cast<const BoolExpr*>(&expr)) {
@@ -1284,6 +1308,16 @@ private:
         }
 
         if (const auto* codeBlock = dynamic_cast<const CodeBlockExpr*>(&expr)) {
+            if (mode == ArithmeticMode::ExactMath) {
+                if (recordFacts) {
+                    addDiagnostic(FactDiagnosticKind::Error,
+                                  "code block expression is not supported in contract predicate",
+                                  expr.offset);
+                }
+                const AbstractValue top = AbstractState::topForType(baseType);
+                if (recordFacts) recordExprValue(expr, top, FactOrigin::Type);
+                return ExprEval{top, FactOrigin::Type, std::move(state), false};
+            }
             if (!recordFacts) {
                 return ExprEval{AbstractState::topForType(baseType), FactOrigin::Type, std::move(state)};
             }
@@ -1314,7 +1348,17 @@ private:
                 if (neg.has_value()) {
                     const AbstractValue val = AbstractValue::fromInt(IntInterval::constant(*neg));
                     if (recordFacts) recordExprValue(expr, val, FactOrigin::Constant);
-                    return ExprEval{val, FactOrigin::Constant, std::move(state)};
+                    return ExprEval{val, FactOrigin::Constant, std::move(state), true};
+                }
+                if (mode == ArithmeticMode::ExactMath) {
+                    if (recordFacts) {
+                        addDiagnostic(FactDiagnosticKind::Error,
+                                      "negated integer literal exceeds mathematical analysis bit-width budget",
+                                      expr.offset);
+                    }
+                    const AbstractValue top = AbstractValue::fromInt(IntInterval::top());
+                    if (recordFacts) recordExprValue(expr, top, FactOrigin::Type);
+                    return ExprEval{top, FactOrigin::Type, std::move(state), false};
                 }
             }
         }
@@ -1323,7 +1367,8 @@ private:
         if (!opEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)),
                             opEval.origins,
-                            std::move(opEval.state)};
+                            std::move(opEval.state),
+                            opEval.contractExprValid};
         }
 
         const FactOriginMask orig = opEval.origins | FactOrigin::Derived;
@@ -1337,7 +1382,7 @@ private:
                 if (mode == ArithmeticMode::ExactMath) {
                     const AbstractValue val = AbstractValue::fromInt(IntInterval::neg(iv));
                     if (recordFacts) recordExprValue(expr, val, orig);
-                    return ExprEval{val, orig, std::move(opEval.state)};
+                    return ExprEval{val, orig, std::move(opEval.state), opEval.contractExprValid};
                 }
                 const CheckedIntResult checked = checkedNeg(iv);
                 if (recordFacts) recordCheckedResult(expr, checked);
@@ -1347,28 +1392,35 @@ private:
                     inCodeBlockDepth_ == 0 && !exprInCodeContext(expr)) {
                     opEval.state.setUnreachable();
                 }
-                return ExprEval{val, orig, std::move(opEval.state)};
+                return ExprEval{val, orig, std::move(opEval.state), opEval.contractExprValid};
             }
 
             case UnaryOp::LogicalNot: {
                 const AbstractValue val = AbstractValue::fromBool(boolNot(opEval.value.asBool()));
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(opEval.state)};
+                return ExprEval{val, orig, std::move(opEval.state), opEval.contractExprValid};
             }
 
             case UnaryOp::BitNot: {
-                if (mode == ArithmeticMode::ExactMath && recordFacts) {
-                    addDiagnostic(FactDiagnosticKind::Warning,
-                                  "bitwise '~' is not supported in contract mathematical context",
-                                  expr.offset);
+                if (mode == ArithmeticMode::ExactMath) {
+                    if (recordFacts) {
+                        addDiagnostic(FactDiagnosticKind::Error,
+                                      "bitwise '~' is not supported in contract mathematical context",
+                                      expr.offset);
+                    }
+                    const AbstractValue val = AbstractValue::fromInt(IntInterval::top());
+                    if (recordFacts) recordExprValue(expr, val, orig);
+                    return ExprEval{val, orig, std::move(opEval.state), false};
                 }
-                const AbstractValue val = AbstractValue::fromInt(
-                    mode == ArithmeticMode::ExactMath ? IntInterval::top() : IntInterval::i32Full());
+                const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(opEval.state)};
+                return ExprEval{val, orig, std::move(opEval.state), opEval.contractExprValid};
             }
         }
-        return ExprEval{AbstractState::topForType(exprBaseType(expr)), orig, std::move(opEval.state)};
+        return ExprEval{AbstractState::topForType(exprBaseType(expr)),
+                        orig,
+                        std::move(opEval.state),
+                        opEval.contractExprValid};
     }
 
     ExprEval analyzeBinaryExpr(const BinaryExpr& expr,
@@ -1406,10 +1458,12 @@ private:
             BoolDomain combined = falseState.isReachable() ? BoolDomain::False : BoolDomain::Bottom;
             FactOriginMask combinedOrigins = lhsEval.origins;
             AbstractState outState = falseState;
+            bool valid = lhsEval.contractExprValid;
 
             if (trueState.isReachable()) {
                 ExprEval rhsEval = analyzeExpr(*expr.right, std::move(trueState), mode, recordFacts);
                 combinedOrigins |= rhsEval.origins;
+                valid = valid && rhsEval.contractExprValid;
                 if (rhsEval.state.isReachable()) {
                     combined = boolJoin(combined, rhsEval.value.asBool());
                     outState = AbstractState::join(outState, rhsEval.state);
@@ -1418,7 +1472,7 @@ private:
 
             const AbstractValue res = AbstractValue::fromBool(combined);
             if (recordFacts) recordExprValue(expr, res, combinedOrigins | FactOrigin::Derived);
-            return ExprEval{res, combinedOrigins | FactOrigin::Derived, std::move(outState)};
+            return ExprEval{res, combinedOrigins | FactOrigin::Derived, std::move(outState), valid};
         }
 
         if (expr.op == BinaryOp::LogicalOr) {
@@ -1426,7 +1480,8 @@ private:
             if (!lhsEval.state.isReachable()) {
                 return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom),
                                 lhsEval.origins,
-                                std::move(lhsEval.state)};
+                                std::move(lhsEval.state),
+                                lhsEval.contractExprValid};
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::True) {
@@ -1438,7 +1493,8 @@ private:
                                                 *expr.left,
                                                 true,
                                                 mode,
-                                                FactOrigin::Branch | lhsEval.origins)};
+                                                FactOrigin::Branch | lhsEval.origins),
+                                lhsEval.contractExprValid};
             }
 
             AbstractState trueState = refineCondition(
@@ -1452,10 +1508,12 @@ private:
             BoolDomain combined = trueState.isReachable() ? BoolDomain::True : BoolDomain::Bottom;
             FactOriginMask combinedOrigins = lhsEval.origins;
             AbstractState outState = trueState;
+            bool valid = lhsEval.contractExprValid;
 
             if (falseState.isReachable()) {
                 ExprEval rhsEval = analyzeExpr(*expr.right, std::move(falseState), mode, recordFacts);
                 combinedOrigins |= rhsEval.origins;
+                valid = valid && rhsEval.contractExprValid;
                 if (rhsEval.state.isReachable()) {
                     combined = boolJoin(combined, rhsEval.value.asBool());
                     outState = AbstractState::join(outState, rhsEval.state);
@@ -1464,23 +1522,26 @@ private:
 
             const AbstractValue res = AbstractValue::fromBool(combined);
             if (recordFacts) recordExprValue(expr, res, combinedOrigins | FactOrigin::Derived);
-            return ExprEval{res, combinedOrigins | FactOrigin::Derived, std::move(outState)};
+            return ExprEval{res, combinedOrigins | FactOrigin::Derived, std::move(outState), valid};
         }
 
         ExprEval lhsEval = analyzeExpr(*expr.left, std::move(state), mode, recordFacts);
         if (!lhsEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)),
                             lhsEval.origins,
-                            std::move(lhsEval.state)};
+                            std::move(lhsEval.state),
+                            lhsEval.contractExprValid};
         }
         ExprEval rhsEval = analyzeExpr(*expr.right, std::move(lhsEval.state), mode, recordFacts);
         if (!rhsEval.state.isReachable()) {
             return ExprEval{AbstractState::bottomForType(exprBaseType(expr)),
                             lhsEval.origins | rhsEval.origins,
-                            std::move(rhsEval.state)};
+                            std::move(rhsEval.state),
+                            lhsEval.contractExprValid && rhsEval.contractExprValid};
         }
 
         const FactOriginMask orig = lhsEval.origins | rhsEval.origins | FactOrigin::Derived;
+        const bool bothValid = lhsEval.contractExprValid && rhsEval.contractExprValid;
         switch (expr.op) {
             case BinaryOp::Add:
             case BinaryOp::Sub:
@@ -1493,7 +1554,7 @@ private:
                                                                            : IntInterval::mul(l, r);
                     const AbstractValue val = AbstractValue::fromInt(exact);
                     if (recordFacts) recordExprValue(expr, val, orig);
-                    return ExprEval{val, orig, std::move(rhsEval.state)};
+                    return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
                 }
 
                 const CheckedIntResult checked = (expr.op == BinaryOp::Add)   ? checkedAdd(l, r)
@@ -1506,7 +1567,7 @@ private:
                     inCodeBlockDepth_ == 0 && !exprInCodeContext(expr)) {
                     rhsEval.state.setUnreachable();
                 }
-                return ExprEval{val, orig, std::move(rhsEval.state)};
+                return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
             }
 
             case BinaryOp::Div:
@@ -1515,32 +1576,36 @@ private:
             case BinaryOp::Shr: {
                 if (mode == ArithmeticMode::ExactMath) {
                     if (recordFacts) {
-                        addDiagnostic(FactDiagnosticKind::Warning,
+                        addDiagnostic(FactDiagnosticKind::Error,
                                       "operator is not supported in contract mathematical context",
                                       expr.offset);
                     }
                     const AbstractValue val = AbstractValue::fromInt(IntInterval::top());
                     if (recordFacts) recordExprValue(expr, val, orig);
-                    return ExprEval{val, orig, std::move(rhsEval.state)};
+                    return ExprEval{val, orig, std::move(rhsEval.state), false};
                 }
                 if (recordFacts) recordExprSafety(expr, SafetyResult::Unknown);
                 const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(rhsEval.state)};
+                return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
             }
 
             case BinaryOp::BitAnd:
             case BinaryOp::BitXor:
             case BinaryOp::BitOr: {
-                if (mode == ArithmeticMode::ExactMath && recordFacts) {
-                    addDiagnostic(FactDiagnosticKind::Warning,
-                                  "bitwise operator is not supported in contract mathematical context",
-                                  expr.offset);
+                if (mode == ArithmeticMode::ExactMath) {
+                    if (recordFacts) {
+                        addDiagnostic(FactDiagnosticKind::Error,
+                                      "bitwise operator is not supported in contract mathematical context",
+                                      expr.offset);
+                    }
+                    const AbstractValue val = AbstractValue::fromInt(IntInterval::top());
+                    if (recordFacts) recordExprValue(expr, val, orig);
+                    return ExprEval{val, orig, std::move(rhsEval.state), false};
                 }
-                const AbstractValue val = AbstractValue::fromInt(
-                    mode == ArithmeticMode::ExactMath ? IntInterval::top() : IntInterval::i32Full());
+                const AbstractValue val = AbstractValue::fromInt(IntInterval::i32Full());
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(rhsEval.state)};
+                return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
             }
 
             case BinaryOp::Lt:
@@ -1551,7 +1616,7 @@ private:
                     evaluateRelationalProof(expr.op, lhsEval.value.asInt(), rhsEval.value.asInt());
                 const AbstractValue val = AbstractValue::fromBool(boolDomainFromProof(p));
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(rhsEval.state)};
+                return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
             }
 
             case BinaryOp::Eq:
@@ -1568,14 +1633,17 @@ private:
                 }
                 const AbstractValue val = AbstractValue::fromBool(resultBool);
                 if (recordFacts) recordExprValue(expr, val, orig);
-                return ExprEval{val, orig, std::move(rhsEval.state)};
+                return ExprEval{val, orig, std::move(rhsEval.state), bothValid};
             }
 
             case BinaryOp::LogicalAnd:
             case BinaryOp::LogicalOr:
                 break;
         }
-        return ExprEval{AbstractState::topForType(exprBaseType(expr)), orig, std::move(rhsEval.state)};
+        return ExprEval{AbstractState::topForType(exprBaseType(expr)),
+                        orig,
+                        std::move(rhsEval.state),
+                        bothValid};
     }
 
     ExprEval analyzeBuiltinClamp(const CallExpr& call,
@@ -1669,16 +1737,19 @@ private:
         std::vector<TrackedValue> argValues;
         argValues.reserve(call.args.size());
         FactOriginMask allArgOrigins = FactOrigin::None;
+        bool argsValid = true;
 
         for (const auto& arg : call.args) {
             ExprEval argEval = analyzeExpr(*arg, std::move(state), mode, recordFacts);
             state = std::move(argEval.state);
             allArgOrigins |= argEval.origins;
+            argsValid = argsValid && argEval.contractExprValid;
             argValues.push_back(TrackedValue{std::move(argEval.value), argEval.origins});
             if (!state.isReachable()) {
                 return ExprEval{AbstractState::bottomForType(exprBaseType(call)),
                                 allArgOrigins,
-                                std::move(state)};
+                                std::move(state),
+                                argsValid};
             }
         }
 
@@ -1691,17 +1762,19 @@ private:
             if (recordFacts && retType != Type::Void) {
                 recordExprValue(call, top, allArgOrigins | FactOrigin::Type);
             }
-            return ExprEval{top, allArgOrigins | FactOrigin::Type, std::move(state)};
+            return ExprEval{top, allArgOrigins | FactOrigin::Type, std::move(state), false};
         }
 
         const std::size_t calleeIdx = targetIt->second;
         const FunctionInfo& calleeInfo = sema_.functions[calleeIdx];
         const FunctionDecl* calleeDecl = fnDecls_[calleeIdx];
 
-        if (mode == ArithmeticMode::ExactMath && !calleeInfo.isCode) {
+        if (mode == ArithmeticMode::ExactMath &&
+            (!calleeInfo.isCode || !ensuresVerified_[calleeIdx] || inCyclicScc_[calleeIdx])) {
             if (recordFacts) {
-                addDiagnostic(FactDiagnosticKind::Warning,
-                              "calling normal function '" + std::string(calleeInfo.name) +
+                addDiagnostic(FactDiagnosticKind::Error,
+                              "unverified or non-code function call '" +
+                                  std::string(calleeInfo.name) +
                                   "' is not supported in contract predicate",
                               call.offset);
             }
@@ -1711,7 +1784,7 @@ private:
             if (recordFacts && retType != Type::Void) {
                 recordExprValue(call, top, allArgOrigins | FactOrigin::Type);
             }
-            return ExprEval{top, allArgOrigins | FactOrigin::Type, std::move(state)};
+            return ExprEval{top, allArgOrigins | FactOrigin::Type, std::move(state), false};
         }
 
         // Build temporary callee parameter state from already-evaluated argument values.
@@ -1771,6 +1844,8 @@ private:
             !inCyclicScc_[calleeIdx]) {
             const auto resSymIt = sema_.ensuresResultSymbols.find(calleeDecl);
             if (resSymIt != sema_.ensuresResultSymbols.end()) {
+                const FactOriginMask propagatedOrigins =
+                    FactOrigin::Ensures | allArgOrigins | ensuresDependencyOrigins_[calleeIdx];
                 calleeState.set(resSymIt->second, AbstractState::topForType(retType), FactOrigin::Type);
                 for (const ContractClause& clause : calleeDecl->contracts) {
                     if (clause.kind != ContractClauseKind::Ensures) {
@@ -1780,11 +1855,11 @@ private:
                                                   *clause.predicate,
                                                   /*assumeTrue=*/true,
                                                   ArithmeticMode::ExactMath,
-                                                  FactOrigin::Ensures | allArgOrigins);
+                                                  propagatedOrigins);
                 }
                 if (calleeState.isReachable()) {
                     retTracked = calleeState.getTracked(resSymIt->second, retType);
-                    retTracked.origins |= (FactOrigin::Ensures | allArgOrigins);
+                    retTracked.origins |= propagatedOrigins;
                 }
             }
         }
@@ -1792,7 +1867,7 @@ private:
         if (recordFacts && retType != Type::Void) {
             recordExprValue(call, retTracked.value, retTracked.origins);
         }
-        return ExprEval{retTracked.value, retTracked.origins, std::move(state)};
+        return ExprEval{retTracked.value, retTracked.origins, std::move(state), argsValid};
     }
 
     ExprEval analyzeCodeBlockExpr(const CodeBlockExpr& expr, AbstractState outerState) {
@@ -1800,18 +1875,24 @@ private:
 
         ++inCodeBlockDepth_;
         codeBlockReturnAccumulators_.emplace_back();
+        codeBlockHasRuntimeAssert_.push_back(false);
 
         (void)analyzeBlock(*expr.body, outerState);
 
         std::optional<TrackedValue> retVal = codeBlockReturnAccumulators_.back();
+        const bool hasRuntimeAssert = codeBlockHasRuntimeAssert_.back();
         codeBlockReturnAccumulators_.pop_back();
+        codeBlockHasRuntimeAssert_.pop_back();
         --inCodeBlockDepth_;
 
+        // If the Code block contains an unexecuted runtime `assert`, do NOT export
+        // post-assert-narrowed facts as unconditional facts outside the block.
         const TrackedValue resultVal =
-            retVal.has_value() ? *retVal
-                               : TrackedValue{AbstractState::topForType(retType), FactOrigin::Type};
+            (!hasRuntimeAssert && retVal.has_value())
+                ? *retVal
+                : TrackedValue{AbstractState::topForType(retType), FactOrigin::Type};
         recordExprValue(expr, resultVal.value, resultVal.origins);
-        return ExprEval{resultVal.value, resultVal.origins, std::move(outerState)};
+        return ExprEval{resultVal.value, resultVal.origins, std::move(outerState), true};
     }
 
     ExprEval analyzeInExpr(const InExpr& expr,
@@ -1850,13 +1931,15 @@ private:
 
         const FactOriginMask orig =
             valEval.origins | startEval.origins | endEval.origins | FactOrigin::Derived;
+        const bool allValid =
+            valEval.contractExprValid && startEval.contractExprValid && endEval.contractExprValid;
         const ProofResult p = proveInRange(valEval.value.asInt(),
                                            startEval.value.asInt(),
                                            endEval.value.asInt(),
                                            range->isInclusive);
         const AbstractValue res = AbstractValue::fromBool(boolDomainFromProof(p));
         if (recordFacts) recordExprValue(expr, res, orig);
-        return ExprEval{res, orig, std::move(endEval.state)};
+        return ExprEval{res, orig, std::move(endEval.state), allValid};
     }
 
     ExprEval analyzeChainedComparisonExpr(const ChainedComparisonExpr& expr,
@@ -1866,19 +1949,21 @@ private:
         if (expr.operands.size() < 2 || expr.ops.size() + 1 != expr.operands.size()) {
             const AbstractValue unknown = AbstractValue::fromBool(BoolDomain::Unknown);
             if (recordFacts) recordExprValue(expr, unknown, FactOrigin::Type);
-            return ExprEval{unknown, FactOrigin::Type, std::move(state)};
+            return ExprEval{unknown, FactOrigin::Type, std::move(state), false};
         }
 
         ExprEval prevEval = analyzeExpr(*expr.operands[0], std::move(state), mode, recordFacts);
         if (!prevEval.state.isReachable()) {
             return ExprEval{AbstractValue::fromBool(BoolDomain::Bottom),
                             prevEval.origins,
-                            std::move(prevEval.state)};
+                            std::move(prevEval.state),
+                            prevEval.contractExprValid};
         }
 
         AbstractState activeState = std::move(prevEval.state);
         AbstractValue prevVal = std::move(prevEval.value);
         FactOriginMask allOrigins = prevEval.origins;
+        bool allValid = prevEval.contractExprValid;
         AbstractState falseStates = AbstractState::unreachable();
         BoolDomain resultBool = BoolDomain::Bottom;
 
@@ -1886,6 +1971,7 @@ private:
             ExprEval nextEval =
                 analyzeExpr(*expr.operands[i + 1], std::move(activeState), mode, recordFacts);
             allOrigins |= nextEval.origins;
+            allValid = allValid && nextEval.contractExprValid;
             if (!nextEval.state.isReachable()) {
                 activeState = AbstractState::unreachable();
                 break;
@@ -1935,7 +2021,7 @@ private:
         AbstractState finalState = AbstractState::join(falseStates, activeState);
         const AbstractValue res = AbstractValue::fromBool(resultBool);
         if (recordFacts) recordExprValue(expr, res, allOrigins | FactOrigin::Derived);
-        return ExprEval{res, allOrigins | FactOrigin::Derived, std::move(finalState)};
+        return ExprEval{res, allOrigins | FactOrigin::Derived, std::move(finalState), allValid};
     }
 
     // ------------------------------------------------------------------------
@@ -2170,13 +2256,16 @@ private:
 
     std::vector<const FunctionDecl*> fnDecls_;
     std::vector<bool> ensuresVerified_;
+    std::vector<FactOriginMask> ensuresDependencyOrigins_;
     std::vector<bool> inCyclicScc_;
 
     const FunctionDecl* currentFn_ = nullptr;
     std::size_t currentFnIndex_ = 0;
     bool currentFnEnsuresOk_ = true;
+    FactOriginMask currentFnEnsuresOrigins_ = FactOrigin::None;
     std::optional<AbstractValue> currentReturnAccumulator_;
     std::vector<std::optional<TrackedValue>> codeBlockReturnAccumulators_;
+    std::vector<bool> codeBlockHasRuntimeAssert_;
     int inCodeBlockDepth_ = 0;
 };
 

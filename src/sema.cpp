@@ -154,6 +154,9 @@ private:
     }
 
     void markMaterializedIfCode(const Expr& expr, ExprType type) {
+        if (inStaticProveDepth_ > 0) {
+            return;
+        }
         if (!inCodeContext() && type.kind == ValueKind::Code) {
             result_.materializedExprs.insert(&expr);
         }
@@ -410,10 +413,19 @@ private:
     }
 
     void analyzeContractStmt(const ContractStmt& stmt) {
+        const bool isStaticProve = (stmt.kind == ContractStmtKind::Prove);
         ++inContractPredicateDepth_;
+        if (isStaticProve) {
+            ++inStaticProveDepth_;
+        }
         const ExprType predType = analyzeExpr(*stmt.predicate);
+        if (isStaticProve) {
+            --inStaticProveDepth_;
+        }
         --inContractPredicateDepth_;
-        markMaterializedIfCode(*stmt.predicate, predType);
+        if (!isStaticProve) {
+            markMaterializedIfCode(*stmt.predicate, predType);
+        }
         if (predType.base != Type::Error && predType.base != Type::Bool) {
             const char* kw = "prove";
             if (stmt.kind == ContractStmtKind::Assert) {
@@ -1241,6 +1253,7 @@ private:
     std::optional<std::size_t> currentFunctionIndex_;
     bool currentFunctionIsCode_ = false;
     int inContractPredicateDepth_ = 0;
+    int inStaticProveDepth_ = 0;
     std::vector<std::vector<std::pair<std::size_t, std::size_t>>> codeCallGraph_;
     SemaResult result_;
 };

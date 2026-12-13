@@ -591,6 +591,33 @@ void testContractsValidCasesAndMetadata() {
             CHECK(sema.materializedExprs.count(assertStmt->predicate.get()) == 1);
         }
     }
+
+    // Verify static `prove` on a `code let` binding does NOT mark it as materialized.
+    {
+        const std::string proveCodeSrc =
+            "code func sq(x: i32) i32 { return x * x; }\n"
+            "func f(x: i32) i32 {\n"
+            "    code let a = sq(x);\n"
+            "    prove a >= 0;\n"
+            "    return 0;\n"
+            "}\n";
+        const LexResult lexed2 = lex(proveCodeSrc);
+        const ParseResult parsed2 = parse(lexed2);
+        CHECK(parsed2.ok());
+        const SemaResult sema2 = analyze(parsed2);
+        CHECK(sema2.ok());
+        if (parsed2.ok() && sema2.ok()) {
+            const auto* proveStmt = dynamic_cast<const ContractStmt*>(
+                parsed2.program.functions[1].body->statements[1].get());
+            const auto* ge =
+                proveStmt ? dynamic_cast<const BinaryExpr*>(proveStmt->predicate.get()) : nullptr;
+            CHECK(proveStmt != nullptr && ge != nullptr);
+            if (proveStmt && ge) {
+                CHECK(sema2.materializedExprs.count(proveStmt->predicate.get()) == 0);
+                CHECK(sema2.materializedExprs.count(ge->left.get()) == 0);
+            }
+        }
+    }
 }
 
 void testContractsNegativeCases() {
