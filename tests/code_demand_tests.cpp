@@ -138,9 +138,9 @@ void testCalls() {
         code func twice(n: i32) i32 { return n + n; }
         code func first(a: i32, b: i32) i32 { return a; }
         code func dormant(z: i32) i32 { return twice(z); }
-        func entry() i32 { return outer(3, code { assert false; return 0; }); }
+        func entry(k: i32) i32 { return outer(3, code { trustme k > 0; return 0; }); }
     )");
-    auto g = p.complete();
+    auto g = p.complete(true);
     CHECK(g.functions.at(0).mayDemandParameter == std::vector<bool>({true, false}));
     CHECK(!g.demanded.nodes[g.versions.at(p.symbol("dead")).front()]);
     CHECK(!g.demanded.nodes[g.functions.at(0).parameters[1]]);
@@ -179,9 +179,9 @@ void testCalls() {
 void testRegionsAndChecks() {
     Pipeline p(R"(
         code func checked(x: i32, y: i32, z: i32) i32 {
-            code let unused = { assert z > 0; return z; };
+            code let unused = { trustme z > 0; return z; };
             code let outer = {
-                let nested = code { assert x > 0; return 9; };
+                let nested = code { trustme x > 0; return 9; };
                 trustme y > 0;
                 return nested;
             };
@@ -191,28 +191,28 @@ void testRegionsAndChecks() {
     )");
     for (bool trust : {false, true}) {
         auto g = p.complete(trust);
-        CHECK(g.functions.at(0).mayDemandParameter == std::vector<bool>({true, trust, false}));
+        CHECK(g.functions.at(0).mayDemandParameter == std::vector<bool>({trust, trust, false}));
         CHECK(g.obligations.size() == 3);
         CHECK(!g.demanded.regions[g.obligations[0].region]);
-        CHECK(!g.demanded.runtimeObligations[0] && g.demanded.runtimeObligations[1]);
+        CHECK(!g.demanded.runtimeObligations[0] && g.demanded.runtimeObligations[1] == trust);
         CHECK(g.demanded.runtimeObligations[2] == trust);
         CHECK(g.demanded.nodes[g.versions.at(p.symbol("arg")).front()] == trust);
         CHECK(g.regions[g.obligations[1].region].parent == g.obligations[2].region);
         for (const auto& node : g.nodes) {
             if (node.nestedRegion == g.obligations[1].region)
-                CHECK(node.requiredObligations == std::vector<ObligationId>{1});
+                CHECK(node.requiredObligations == (trust ? std::vector<ObligationId>{1} : std::vector<ObligationId>{}));
         }
     }
     Pipeline snapshot(R"(
         code func f(x: i32) i32 {
             var v = x;
-            assert v > 0;
+            trustme v > 0;
             v = 0;
             return 10;
         }
         func entry() i32 { return f(1); }
     )");
-    auto g = snapshot.complete();
+    auto g = snapshot.complete(true);
     const auto& versions = g.versions.at(snapshot.symbol("v"));
     CHECK(g.demanded.nodes[versions[0]] && !g.demanded.nodes[versions[1]]);
     auto predicate = *g.obligations.front().predicateNode;
@@ -245,11 +245,11 @@ void testStaticAndMissingEvidence() {
     auto unknown = p.complete();
     for (const auto& ob : unknown.obligations) CHECK(!ob.reportedStatus);
 
-    Pipeline q("code func f(x: i32) i32 { assert x > 0; return x + 1; } "
+    Pipeline q("code func f(x: i32) i32 { trustme x > 0; return x + 1; } "
                "func entry() i32 { return f(1); }");
     q.facts.exprSafety.clear();
     q.facts.obligations.clear();
-    auto conservative = q.complete();
+    auto conservative = q.complete(true);
     CHECK(conservative.demanded.runtimeObligations.at(0));
     CHECK(conservative.demanded.nodes[*conservative.regions[0].result]);
 
@@ -258,12 +258,11 @@ void testStaticAndMissingEvidence() {
     CHECK(!stat.demanded.nodes[stat.versions.at(staticOnly.symbol("value")).front()]);
     CHECK(!stat.demanded.runtimeObligations.at(0));
 
-    Pipeline proven("code func f() i32 { assert true; return 1; } func g() i32 { return f(); }");
-    auto retained = proven.complete();
-    CHECK(retained.obligations.front().reportedStatus == ObligationStatus::Proven);
+    Pipeline proven("code func f() i32 { trustme true; return 1; } func g() i32 { return f(); }");
+    auto retained = proven.complete(true);
     CHECK(retained.demanded.runtimeObligations.front());
     proven.facts.obligations.front().status = ObligationStatus::Failed;
-    CHECK(analyzeCodeDemand(proven.parsed, proven.sema, proven.facts).status ==
+    CHECK(analyzeCodeDemand(proven.parsed, proven.sema, proven.facts, {true}).status ==
           CodeDemandStatus::Error);
 }
 
@@ -571,7 +570,7 @@ void testShortCircuit() {
 void testCallContexts() {
     Pipeline p(R"(
         code func choose(flag: bool, a: i32, b: i32) i32 {
-            if flag { assert a > 0; return a; }
+            if flag { trustme a > 0; return a; }
             return b;
         }
         code func wrap(p: bool, v: i32) i32 { return choose(p, v, 10); }
@@ -579,7 +578,7 @@ void testCallContexts() {
             return wrap(p, x + 1) - wrap(q, x * 2);
         }
     )");
-    auto g = p.complete();
+    auto g = p.complete(true);
     CHECK(g.functions.at(0).mayDemandParameter == std::vector<bool>({true, true, true}));
     auto root = *g.regions[2].result;
     auto left = g.nodes[root].inputs[0];
@@ -676,31 +675,25 @@ void testLoopControl() {
     Pipeline p(R"(
         code func unused() i32 {
             for i in 0..(1 / 0) { let v = i; }
-            for {} return 10;
+            return 10;
         }
-        code func needed() i32 { var x = 0; for { x = 1; } assert true; return x; }
         code func early(flag: bool) i32 {
-            for { if flag { return 5; } } return 6;
+            for i in 0..3 { if flag { return 5; } }
+            return 6;
         }
     )");
     auto g = p.complete();
     CHECK(!g.ifRequested.nodes[op(g, BinaryOp::Div)]);
-    CHECK(!g.ifRequested.loops[0] && !g.ifRequested.loops[1]);
-    CHECK(g.loops[1].bypass && !g.loops[1].normalExit);
+    CHECK(!g.ifRequested.loops[0]);
     Selection unused{g};
     unused.run();
     CHECK(unused.entered.empty() && unused.count(*g.regions[0].returns[0].value));
-    CHECK(g.ifRequested.loops[2] && !g.loops[2].normalExit);
-    Selection needed{g, {}, [](auto, const Path&) { return 2; }};
-    needed.run(1);
-    CHECK(needed.noExit && needed.checks.empty() && needed.returned.empty());
     for (bool flag : {false, true}) {
         Selection early{g, [flag](auto, const Path&) { return flag; },
                         [](auto, const Path&) { return 2; }};
-        early.run(2);
-        CHECK(early.noExit != flag);
-        CHECK(early.count(*g.regions[2].returns[0].value) == int(flag));
-        CHECK(!early.count(*g.regions[2].returns[1].value));
+        early.run(1);
+        CHECK(early.count(*g.regions[1].returns[0].value) == int(flag));
+        CHECK(early.count(*g.regions[1].returns[1].value) == int(!flag));
     }
 
     Pipeline nested(R"(
@@ -723,33 +716,31 @@ void testLoopControl() {
     CHECK(s.visited.contains({add, Path{{{}, 0, 2}, {{}, 1, 1}}}));
     CHECK(s.visited.contains({add, Path{{{}, 0, 1}, {{}, 1, 0}}}));
 
-    Pipeline cond(R"(
-        code func f(n: i32) i32 {
+    Pipeline inclusive(R"(
+        code func f() i32 {
             var i = 0;
-            for i < n { i++; }
             for k in 2147483647..=2147483647 { i += 1; }
             return i;
         }
     )");
-    auto c = cond.complete();
-    CHECK(c.loops[0].kind == LoopKind::Condition && c.loops[1].kind == LoopKind::Inclusive);
-    Selection t{c, {}, [](auto id, const Path&) { return id == 0 ? 3 : 1; }};
+    auto c = inclusive.complete();
+    CHECK(c.loops[0].kind == LoopKind::Inclusive);
+    Selection t{c, {}, [](auto, const Path&) { return 1; }};
     t.run();
-    CHECK(t.count(*c.loops[0].condition) == 4);
-    CHECK(t.count(*c.loops[1].start) == 1 && t.count(*c.loops[1].end) == 1);
-    CHECK(t.count(*c.loops[1].carried[0].backedge) == 1);
+    CHECK(t.count(*c.loops[0].start) == 1 && t.count(*c.loops[0].end) == 1);
+    CHECK(t.count(*c.loops[0].carried[0].backedge) == 1);
 }
 
 void testControlledObligations() {
     Pipeline p(R"(
         code func f(x: i32, flag: bool) i32 {
-            code let unused = { if flag { assert false; } return 4; };
-            assert x >= 0;
+            code let unused = { if flag { trustme x > 0; } return 4; };
+            trustme x >= 0;
             for i in 0..3 {
-                if i == 1 { assert x >= i; } else { trustme x >= 0; }
+                if i == 1 { trustme x >= i; } else { trustme x >= 0; }
             }
             if flag { return 1; }
-            assert x < 100;
+            trustme x < 100;
             return 2;
         }
         code func only(x: i32) i32 {
@@ -759,7 +750,7 @@ void testControlledObligations() {
     )");
     for (bool trust : {false, true}) {
         auto g = p.complete(trust);
-        CHECK(g.ifRequested.loops[0] && g.ifRequested.loops[1] == trust);
+        CHECK(g.ifRequested.loops[0] == trust && g.ifRequested.loops[1] == trust);
         CHECK(!g.ifRequested.runtimeObligations[0]);
         for (bool flag : {false, true}) {
             Selection s{g, [flag](auto, const Path& path) {
@@ -769,15 +760,15 @@ void testControlledObligations() {
             std::vector<ObligationId> ids;
             for (const auto& [id, path] : s.checks) ids.push_back(id);
             std::vector<ObligationId> expected = trust ? std::vector<ObligationId>{1, 3, 2, 3}
-                                                       : std::vector<ObligationId>{1, 2};
-            if (!flag) expected.push_back(4);
+                                                       : std::vector<ObligationId>{};
+            if (trust && !flag) expected.push_back(4);
             CHECK(ids == expected);
             if (trust) CHECK(s.checks[1].second != s.checks[3].second);
         }
     }
     Pipeline assumed("code func f(x: i32) i32 { let v = x + 1; "
-                     "assert v <= 2147483647; return 0; }");
-    auto a = assumed.complete();
+                     "trustme v <= 2147483647; return 0; }");
+    auto a = assumed.complete(true);
     CHECK(a.ifRequested.runtimeObligations[0] && a.ifRequested.nodes[op(a, BinaryOp::Add)]);
     Selection fails{a};
     fails.fails = op(a, BinaryOp::Add);
@@ -787,44 +778,32 @@ void testControlledObligations() {
     Pipeline block(R"(
         code func f(flag: bool, x: i32) i32 {
             code let task = {
-                if x > 0 { assert x < 20; return x; }
+                if x > 0 { trustme x < 20; return x; }
                 return 1;
             };
             if flag { return task; }
             return 0;
         }
     )");
-    auto nested = block.complete();
+    auto nested = block.complete(true);
     for (bool use : {false, true}) for (bool positive : {false, true}) {
         Selection path{nested, [&](auto, const Path& p) { return p.empty() ? use : positive; }};
         path.run();
         CHECK(path.checks.size() == (use && positive ? 1u : 0u));
         CHECK(path.count(nested.functions.at(0).parameters[1]) == int(use));
     }
-
-    Pipeline nonreturn(R"(
-        code func f() i32 {
-            let v = code { var x = 0; for { x = 1; } return x; };
-            assert v <= 2147483647;
-            return 1;
-        }
-    )");
-    auto stuck = nonreturn.complete();
-    Selection noResult{stuck, {}, [](auto, const Path&) { return 1; }};
-    noResult.run();
-    CHECK(noResult.noExit && noResult.checks.empty() && noResult.returned.empty());
 }
 
 void testOrdinaryOrder() {
     const std::string helpers = R"(
         func spin() i32 { for {} }
-        code func first(a: i32, b: i32) i32 { assert true; return a; }
+        code func first(a: i32, b: i32) i32 { trustme true; return a; }
     )";
     for (const char* value : {"spin() + first(10, 1 / 0)",
                               "first(spin(), first(10, 1 / 0))",
                               "first(0, first(spin(), 1 / 0))"}) {
         Pipeline p(helpers + "func f() i32 { assert true; return " + value + "; }");
-        auto g = p.complete();
+        auto g = p.complete(true);
         Selection s{g};
         for (auto [expr, id] : g.expressions)
             if (auto* call = dynamic_cast<const CallExpr*>(expr); call && call->callee == "spin")
@@ -835,7 +814,7 @@ void testOrdinaryOrder() {
         CHECK(s.checks.size() == 1 && s.checks[0].first == 1);
     }
     Pipeline nested(helpers + "func f() i32 { return first(1, first(2, 1 / 0)); }");
-    auto g = nested.complete();
+    auto g = nested.complete(true);
     Selection s{g};
     s.fails = op(g, BinaryOp::Div);
     s.run(2);
@@ -845,30 +824,12 @@ void testOrdinaryOrder() {
 }
 
 void testLoopDiscovery() {
-    Pipeline p(R"(
-        code func f(flag: bool) i32 {
-            if flag { return 3; }
-            var n = 0;
-            for { n = 1; }
-            assert 0 == 0;
-            return (1 / 0) + n;
-        }
-    )");
-    auto g = p.complete();
-    for (bool early : {false, true}) {
-        Selection s{g, [early](auto, const auto&) { return early; },
-                    [](auto, const auto&) { return 1; }};
-        s.fails = op(g, BinaryOp::Div);
-        s.run();
-        CHECK(!s.failed && s.noExit == !early && s.checks.empty());
-        CHECK(s.returned.size() == std::size_t(early) && !s.count(*s.fails));
-    }
     Pipeline two(R"(
         code func f() i32 {
             var n = 0;
             for i in 0..(1 / 0) { n = i; }
             var m = 0;
-            for { m = 1; }
+            for j in 0..2 { m = j; }
             return m + n;
         }
     )");
@@ -877,17 +838,6 @@ void testLoopDiscovery() {
     s.fails = op(both, BinaryOp::Div);
     s.run();
     CHECK(s.failed && !s.noExit && s.entered.size() == 1);
-
-    Pipeline guarded("code func f(b: bool) i32 { var n = 0; if b { for { n = 1; } } "
-                     "assert true; return (1 / 0) + n; }");
-    auto conditional = guarded.complete();
-    for (bool flag : {false, true}) {
-        Selection path{conditional, [flag](auto, const auto&) { return flag; },
-                       [](auto, const auto&) { return 1; }};
-        path.fails = op(conditional, BinaryOp::Div);
-        path.run();
-        CHECK(path.noExit == flag && path.failed != flag && path.checks.empty() == flag);
-    }
 }
 
 void testProofSites() {
@@ -922,31 +872,31 @@ void testProofSites() {
         partial.obligations.erase(partial.obligations.begin() + i);
         CHECK(analyzeCodeDemand(p.parsed, p.sema, partial).verification == CodeVerification::Pending);
     }
-    Pipeline guarded("code func h(x: i32) i32 { trustme x > 0; assert x > 0; return x - 1; }");
+    Pipeline guarded("code func h(x: i32) i32 { trustme x > 0; prove x > 0; return x - 1; }");
     auto checked = guarded.complete(true);
     auto& assume = checked.obligations[0];
     auto& check = checked.obligations[1];
     CHECK(assume.position < check.position && assume.control == check.control);
     CHECK(check.sites[0].origins & FactOrigin::Trusted);
-    CHECK(checked.nodes[op(checked, BinaryOp::Sub)].position > check.position);
+    CHECK(checked.nodes[op(checked, BinaryOp::Sub)].position >= check.position);
     CHECK(checked.nodes[op(checked, BinaryOp::Sub)].localSafety == SafetyResult::ProvenSafe);
     Selection selected{checked};
     selected.run();
-    CHECK(selected.checks.size() == 2 && selected.checks[0].first == 0);
+    CHECK(selected.checks.size() == 1 && selected.checks[0].first == 0);
 }
 
 void testVerificationBoundary() {
     const std::string helper = "code func pos(x: i32) bool requires x > 0 { return true; } ";
     for (auto body : {"if false { return pos(-1); } return true;",
                       "return false && pos(-1);", "return true || pos(-1);",
-                      "if false { return code { assert true; return pos(-1); }; } return true;"}) {
+                      "if false { return code { trustme true; return pos(-1); }; } return true;"}) {
         Pipeline dead(helper + "code func f() bool { " + body + " }");
         CHECK(analyzeCodeDemand(dead.parsed, dead.sema, dead.facts).verification ==
               CodeVerification::Verified);
     }
     Pipeline idle(helper + "code func f() bool { let unused = pos(-1); return true; }");
     CHECK(idle.facts.hasErrors());
-    Pipeline loop("func host() i32 { return code { for { trustme true; } return 3; }; }");
+    Pipeline loop("func host() i32 { return code { for i in 0..3 { trustme true; } return 3; }; }");
     CHECK(analyzeCodeDemand(loop.parsed, loop.sema, loop.facts).lowering == CodeLowering::Supported);
     auto checkedLoop = analyzeCodeDemand(loop.parsed, loop.sema, loop.facts, {true});
     CHECK(checkedLoop.verification == CodeVerification::Verified);
@@ -964,7 +914,7 @@ void testVerificationBoundary() {
     CHECK(inspect.graph && inspect.verification == CodeVerification::NotChecked);
     CHECK(!inspect.graph->obligations[0].reportedStatus);
     CHECK(inspect.lowering == CodeLowering::Unsupported);
-    Pipeline skipped("code func f() i32 { for {} prove false; return 10; }");
+    Pipeline skipped("code func f() i32 { for i in 0..3 {} prove false; return 10; }");
     auto missing = buildCodeDemandStructure(skipped.parsed, skipped.sema);
     CHECK(missing.graph && missing.graph->obligations.size() == 1);
     CHECK(!missing.graph->ifRequested.runtimeObligations[0]);
@@ -981,7 +931,7 @@ void testVerificationBoundary() {
 
 void testBoundaries() {
     for (const char* text : {
-        "code func f() i32 { for {} return 10; }",
+        "code func f() i32 { for i in 0..3 {} return 10; }",
         "code func f(x: bool) i32 { if x { return 1; } return 2; }",
         "code func f(x: bool) bool { return x && true; }",
         "code func f(x: i32) bool { return 0 < x < 10; }",
@@ -994,6 +944,9 @@ void testBoundaries() {
         CHECK(result.lowering == CodeLowering::Supported);
     }
     for (const char* text : {"func f(", "code func f() i32 { return true; }",
+                             "code func f() i32 { for {} return 10; }",
+                             "code func f(b: bool) i32 { for b {} return 10; }",
+                             "code func f(x: i32) i32 { assert x > 0; return x; }",
                              "code func f() i32 { prove false; return 1; }"}) {
         Pipeline p(text);
         auto result = analyzeCodeDemand(p.parsed, p.sema, p.facts);

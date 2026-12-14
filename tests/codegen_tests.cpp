@@ -168,9 +168,13 @@ void testDiagnostics() {
     reject("func f() i32 { return code { var x = 0; for i in 0..4 { "
            "if x > i { x = i; } else { x++; } } return x; }; }", "Code loop");
     reject("code func f(flag: bool) i32 { var x = 0; for { x++; } "
-           "if flag { return x; } return 3; } func host() i32 { return f(true); }", "Code loop");
+           "if flag { return x; } return 3; } func host() i32 { return f(true); }",
+           "not allowed in a 'code' context");
     reject("func f() i32 { return code { var i = 0; var x = 0; "
-           "for i < 4 { i++; x = i; } return x; }; }", "Code loop");
+           "for i < 4 { i++; x = i; } return x; }; }",
+           "not allowed in a 'code' context");
+    reject("code func f(x: i32) i32 { assert x > 0; return x; }",
+           "not allowed in a 'code' context");
     reject("code func f(flag: bool) i32 { var x = 0; for i in 0..4 { "
            "if flag { x++; } } return x; } func host() i32 { return f(true); }", "Code loop");
     reject("code func f() i32 { prove false; return 0; }");
@@ -212,7 +216,7 @@ void testCode() {
     ProgramIR p(R"(
         code func twice(x: i32) i32 { return x + x; }
         code func first(x: i32, y: i32) i32 { return x; }
-        code func dead() i32 { var a = 1; for { a++; } return a; }
+        code func dead() i32 { var a = 1; for i in 0..10 { a += 1 / 0; } return a; }
         func noWork(x: i32) i32 {
             code let task = { var a = x + 1; a = 10; return first(a, 1 / 0); };
             return task;
@@ -220,13 +224,13 @@ void testCode() {
         func use(x: i32) i32 { code let task = twice(x * x); return task + task; }
         func ordinary(x: i32) i32 { return x; }
         func once(x: i32) i32 { return twice(ordinary(x)); }
-        func check(x: i32) i32 { code let v = { assert x > 0; return x; }; return v + v; }
+        func check(x: i32) i32 { code let v = { trustme x > 0; return x; }; return v + v; }
         code func middle(x: i32) bool { return 0 < x * x < 10; }
         func chain(x: i32) bool { return middle(x); }
-        code func guards(x: i32) i32 { trustme x > 0; assert x < 8; return 1; }
+        code func guards(x: i32) i32 { trustme x > 0; trustme x < 8; return 1; }
         func ordered(x: i32) i32 { return guards(x); }
         func paths(x: i32, flag: bool) i32 {
-            code let v = { assert x > 0; return x; };
+            code let v = { trustme x > 0; return x; };
             if flag { assert v > 0; } else { assert v < 10; }
             return v;
         }
@@ -434,34 +438,22 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
     loop("var x = 1; for i in 0..3 { for j in 0..2 { x += i + j; } } return x;", 10);
     run("code func twice(x: i32) i32 { return x + x; } " + main +
         "return code { var x = 0; for i in 0..4 { x += twice(i) + twice(i + 1); } return x; }; }", 32);
-    loop("for 1 / 0 > 1 {} for i in 1 / 0..2 {} for {} return 10;", 10);
+    loop("for i in 1 / 0..2 {} return 10;", 10);
     loop("var x = 0; for i in 2147483646..=2147483647 { x++; } return x;", 2);
-    loop("var x = 0; for x < 5 { x++; } return x;", 5);
-    loop("var x = 0; for x < 8 { x++; if x == 4 { return x; } assert x < 4; } return x;", 4);
-    loop("var x = 3; for false { x = 1 / 0; } return x;", 3);
-    loop("for i in 0..4 { let t = code { assert i < 3; return i; }; assert t == i; } return 9;", trap);
-    loop("var x = 0; for i in 0..4 { let t = code { assert i < 4; return i; }; x += t + t; } return x;", 12);
+    loop("var x = 0; for i in 0..4 { let t = code { return i; }; x += t + t; } return x;", 12);
     run("code func add(n: i32, y: i32) i32 { var s = 0; for i in 0..n { s += y; } return s; } " +
         main + "return code { return add(0, 1 / 0) + add(3, 2 + 3); }; }", 15);
-    loop("for i in 0..0 { assert false; } return 9;", 9);
-    const std::string check = "code func f(x: i32) i32 { for i in 0..100 { assert x > i; } return 10; } ";
-    run(check + main + "return f(100); }", 10);
-    run(check + main + "return f(99); }", trap);
+    loop("for i in 0..0 { trustme i > 0; } return 9;", 9, true);
+    const std::string check = "code func f(x: i32) i32 { for i in 0..100 { trustme x > i; } return 10; } ";
+    run(check + main + "return f(100); }", 10, true);
+    run(check + main + "return f(99); }", trap, true);
     run(main + "var sum = 0; for n in 0..4 { code let t = { var x = 0; "
         "for i in 0..n { x += n; } return x; }; sum += t + t; } return sum; }", 28);
-    loop("for i in 0..5 { if i == 3 { return i; } assert i < 3; } return 9;", 3);
-    loop("for i in 0..5 { if i > 2 { assert i < 4; } } return 1;", trap);
+    loop("for i in 0..5 { if i == 3 { return i; } trustme i < 3; } return 9;", 3, true);
+    loop("for i in 0..5 { if i > 2 { trustme i < 4; } } return 1;", trap, true);
     loop("for i in 0..3 { trustme i < 2; } return 8;", 8);
     loop("for i in 0..3 { trustme i < 2; } return 8;", trap, true);
-    loop("for i in 0..3 { for j in 0..2 { assert i + j < 4; } } return 4;", 4);
-    loop("for { return 7; }", 7);
-    loop("var x = 0; for { x = 1; } return 1 / 0 + x;", timeout);
-    loop("var x = 0; for true { x++; } assert false; return x;", timeout);
-    loop("for { assert false; } return 1;", trap);
-    const std::string stop = "code func stop() i32 { var x = 0; for { x = 1; } return x; } ";
-    run(stop + main + "return code { for i in stop()..(1 / 0) { assert false; } return 2; }; }", timeout);
-    run(stop + main + "return code { for i in (1 / 0)..stop() { assert false; } return 2; }; }", trap);
-    run(stop + main + "return code { if false && stop() > 0 { return 1; } return 5; }; }", 5);
+    loop("for i in 0..3 { for j in 0..2 { trustme i + j < 4; } } return 4;", 4, true);
     run(first + main + "code let t = first(10, 2147483647 + 1); return t; }", 10);
     run(first + main + "return first(10, 2147483647 + 1); }", trap);
     run(first + main + "return first(10, first(1, 1 / 0)); }", trap);
@@ -470,7 +462,7 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
                "let saved = a; a++; a *= 3; a--; return saved + a; }; }", 34);
     run(main + "return code { var a = 2147483647 + 1; let old = a; a = 10; return old; }; }", trap);
     run(main + "return code { let a = 2147483647 + 1; return a * 0; }; }", trap);
-    run(main + "return code { if 1 / 0 > 0 { let skip = 3; } for {} "
+    run(main + "return code { if 1 / 0 > 0 { let skip = 3; } "
                "for i in 0..(1 / 0) { let skipped = i; } return 11; }; }", 11);
     const std::string branch = "code func f(x: i32, b: bool) i32 { var a = x + 1; "
                                "if b { a = 10; } return a; } ";
@@ -480,35 +472,36 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
         code func mix(x: i32, p: bool, q: bool) i32 {
             var a = x + 1;
             if p {
-                assert x > 0;
+                trustme x > 0;
                 if q { a = 7; } else { a = 9; }
             } else if q { a = 5; }
-            assert a > 0;
+            trustme a > 0;
             return a;
         }
     )";
-    run(nested + main + "return mix(2147483647, true, false) + mix(2147483647, false, true); }", 14);
-    run(nested + main + "return mix(0, true, true); }", trap);
+    run(nested + main + "return mix(2147483647, true, false) + mix(2147483647, false, true); }", 14, true);
+    run(nested + main + "return mix(0, true, true); }", trap, true);
     const std::string shared = R"(
         code func shared(x: i32, b: bool) i32 {
-            let a = code { assert x > 0; return x + 1; };
-            if b { assert a < 8; }
+            let a = code { trustme x > 0; return x + 1; };
+            if b { trustme a < 8; }
             return a + a;
         }
     )";
-    run(shared + main + "return shared(2, true) + shared(8, false); }", 24);
-    run(shared + main + "return shared(8, true); }", trap);
-    run(shared + main + "return shared(0, false); }", trap);
+    run(shared + main + "return shared(2, true) + shared(8, false); }", 24, true);
+    run(shared + main + "return shared(8, true); }", trap, true);
+    run(shared + main + "return shared(0, false); }", trap, true);
     const std::string choose = R"(
         code func choose(b: bool, x: i32, y: i32) i32 {
-            if b { assert x > 0; return x; } return y;
+            if b { trustme x > 0; return x; } return y;
         }
         code func wrap(b: bool, x: i32) i32 { return choose(b, x + 1, 10); }
     )";
-    run(choose + main + "return wrap(false, 2147483647) + wrap(true, 3); }", 14);
-    run(choose + main + "return wrap(true, 2147483647); }", trap);
-    run(choose + main + "return wrap(true, 1) + wrap(true, -2); }", trap);
-    run(choose + main + "return choose(false, code { assert false; return 2; }, 4); }", 4);
+    run(choose + main + "return wrap(false, 2147483647) + wrap(true, 3); }", 14, true);
+    run(choose + main + "return wrap(true, 2147483647); }", trap, true);
+    run(choose + main + "return wrap(true, 1) + wrap(true, -2); }", trap, true);
+    const std::string dynId = "func dynId(x: i32) i32 { return x; } ";
+    run(dynId + choose + main + "let z = dynId(0); return choose(false, code { trustme z > 0; return 2; }, 4); }", 4, true);
     run("code func g(x: i32) i32 requires x > 0 ensures result > 0 { prove x > 0; return x; } " +
         main + "return 7 -> g(); }", 7);
     run("code func yes(x: i32) bool { return true; } " +
@@ -516,26 +509,26 @@ void execute(llvm::StringRef lli, llvm::StringRef opt) {
     run(main + "return code { if false && 1 / 0 > 0 { return 1; } "
                "else if 2 < 1 < 1 / 0 { return 2; } "
                "if true || 1 / 0 > 0 { return 17; } return 0; }; }", 17);
-    run(main + "return code { code let unused = { assert false; return 2; }; return 9; }; }", 9);
-    run(main + "return code { assert false; return 9; }; }", trap);
-    run("code func f(x: i32) i32 { let y = x + 1; assert y <= 2147483647; return 10; } " +
-        main + "return f(2147483647); }", trap);
-    run("code func f(x: i32) i32 { assert x * x * x * x * x > 340282366920938463463374607431768211456; "
-        "return 11; } " + main + "return f(2147483647); }", 11);
-    const std::string trustCode = "code func f(x: i32) i32 { trustme x > 0; assert x > 0; "
+    run(dynId + main + "let z = dynId(0); return code { code let unused = { trustme z > 0; return 2; }; return 9; }; }", 9, true);
+    run(dynId + main + "let z = dynId(0); return code { trustme z > 0; return 9; }; }", trap, true);
+    run("code func f(x: i32) i32 { let y = x + 1; trustme y <= 2147483647; return 10; } " +
+        main + "return f(2147483647); }", trap, true);
+    run("code func f(x: i32) i32 { trustme x * x * x * x * x > 340282366920938463463374607431768211456; "
+        "return 11; } " + main + "return f(2147483647); }", 11, true);
+    const std::string trustCode = "code func f(x: i32) i32 { trustme x > 0; "
                                   "trustme x < 10; return 5; } ";
     run(trustCode + main + "return f(5); }", 5, true);
     run(trustCode + main + "return f(10); }", trap, true);
     run(main + "return code { let a = 1 / 0; trustme a > 0; return 7; }; }", 7);
     run(main + "return code { let a = 1 / 0; trustme a > 0; return 7; }; }", trap, true);
     run(main + "var sum = 0; code let base = 5; for i in 0..4 { "
-               "code let t = { assert i >= 0; return i + base; }; "
-               "if i > 1 { sum += t; } sum += t; } return sum + base; }", 46);
+               "code let t = { trustme i >= 0; return i + base; }; "
+               "if i > 1 { sum += t; } sum += t; } return sum + base; }", 46, true);
     run(main + "var sum = 0; for i in 0..3 { code let t = i + 1; "
                "for j in 0..2 { if j == 1 { sum += t; } } sum += t; } return sum; }", 12);
     run(main + "var i = 0; code let b = true; for b && i < 3 { i++; } return i + 10; }", 13);
-    run(main + "for i in 0..3 { code let t = { assert i < 2; return i; }; "
-               "assert t >= 0; } return 8; }", trap);
+    run(main + "for i in 0..3 { code let t = { trustme i < 2; return i; }; "
+               "assert t >= 0; } return 8; }", trap, true);
     run(main + "return code { if -8 >> 2 == -2 && 3 in 1..=3 { return 23; } return 0; }; }", 23);
     run(main + "return code { return clamp(2147483647 + 1, 0..8); }; }", trap);
     run(main + "return code { const c = 2; let x = -2147483648 % -1; "

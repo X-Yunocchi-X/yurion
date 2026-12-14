@@ -1323,6 +1323,17 @@ private:
         }
 
         auto merged = AbstractState::join(thenOut, elseOut);
+        if ((branchOrigins & FactOrigin::Trusted) &&
+            (!thenState.isReachable() || !elseState.isReachable()) && merged.isReachable()) {
+            std::unordered_set<SymbolId> prunedWrites;
+            collectModifiedSymbols(stmt, prunedWrites);
+            for (auto id : prunedWrites) {
+                auto type = sema_.symbols[id].baseType;
+                auto tracked = merged.getTracked(id, type);
+                tracked.origins |= FactOrigin::Trusted;
+                merged.setTracked(id, std::move(tracked));
+            }
+        }
         const bool optional = inCodeBlockDepth_ && optionalBranches_.contains(&stmt);
         if (optional || (branchOrigins & FactOrigin::Conditional)) {
             if ((branchOrigins & FactOrigin::Conditional) && !conditionalBlocks_.empty())
@@ -1654,6 +1665,9 @@ private:
                             ? bodyExit : AbstractState::join(entryState, bodyExit);
             const auto& loop = demand_.loops.at(loops_.at(&stmt));
             if (iterOrigins & FactOrigin::Conditional) {
+                if (commitResults_ && !conditionalBlocks_.empty()) {
+                    conditionalBlocks_.back() = true;
+                }
                 for (const auto& carried : loop.carried) {
                     auto type = sema_.symbols[carried.symbol].baseType;
                     exit.set(carried.symbol, AbstractState::topForType(type), iterOrigins);
@@ -1664,8 +1678,16 @@ private:
             auto out = entryState;
             for (const auto& carried : loop.carried) {
                 auto type = sema_.symbols[carried.symbol].baseType;
-                if (exit.isReachable()) out.setTracked(carried.symbol, exit.getTracked(carried.symbol, type));
-                else out.set(carried.symbol, AbstractState::topForType(type), FactOrigin::Conditional);
+                if (exit.isReachable()) {
+                    auto tracked = exit.getTracked(carried.symbol, type);
+                    if (tracked.origins & FactOrigin::Trusted) {
+                        tracked = {AbstractState::topForType(type),
+                                   tracked.origins | FactOrigin::Conditional};
+                    }
+                    out.setTracked(carried.symbol, std::move(tracked));
+                } else {
+                    out.set(carried.symbol, AbstractState::topForType(type), FactOrigin::Conditional);
+                }
             }
             return out;
         }
@@ -1904,7 +1926,13 @@ private:
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::False) {
-                if (recordFacts) markSkippedOperand(*expr.right);
+                bool valid = lhsEval.contractExprValid;
+                if (mode == ArithmeticMode::ExactMath) {
+                    ExprEval rhsCheck = analyzeExpr(*expr.right, lhsEval.state, mode, recordFacts);
+                    valid = valid && rhsCheck.contractExprValid;
+                } else if (recordFacts) {
+                    markSkippedOperand(*expr.right);
+                }
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::False);
                 if (recordFacts) recordExprValue(expr, res, lhsEval.origins);
                 return ExprEval{res,
@@ -1914,7 +1942,7 @@ private:
                                                 false,
                                                 mode,
                                                 FactOrigin::Branch | lhsEval.origins),
-                                lhsEval.contractExprValid};
+                                valid};
             }
 
             AbstractState falseState = refineCondition(
@@ -1955,7 +1983,13 @@ private:
             }
             const BoolDomain lhsBool = lhsEval.value.asBool();
             if (lhsBool == BoolDomain::True) {
-                if (recordFacts) markSkippedOperand(*expr.right);
+                bool valid = lhsEval.contractExprValid;
+                if (mode == ArithmeticMode::ExactMath) {
+                    ExprEval rhsCheck = analyzeExpr(*expr.right, lhsEval.state, mode, recordFacts);
+                    valid = valid && rhsCheck.contractExprValid;
+                } else if (recordFacts) {
+                    markSkippedOperand(*expr.right);
+                }
                 const AbstractValue res = AbstractValue::fromBool(BoolDomain::True);
                 if (recordFacts) recordExprValue(expr, res, lhsEval.origins);
                 return ExprEval{res,
@@ -1965,7 +1999,7 @@ private:
                                                 true,
                                                 mode,
                                                 FactOrigin::Branch | lhsEval.origins),
-                                lhsEval.contractExprValid};
+                                valid};
             }
 
             AbstractState trueState = refineCondition(
@@ -2241,7 +2275,7 @@ private:
             }
 
             if (ioIt->second == BuiltinIoKind::ReadI32) {
-                const AbstractValue val = AbstractValue::fromInt(IntInterval::top());
+                const AbstractValue val = AbstractState::topForType(Type::I32);
                 if (recordFacts) recordExprValue(call, val, FactOrigin::Type);
                 return ExprEval{val, FactOrigin::Type, std::move(state), true};
             }
@@ -2512,9 +2546,15 @@ private:
                 evaluateRelationalProof(expr.ops[i], prevVal.asInt(), nextEval.value.asInt());
 
             if (stepProof == ProofResult::Disproven) {
-                if (recordFacts)
+                if (mode == ArithmeticMode::ExactMath) {
+                    for (auto j = i + 2; j < expr.operands.size(); ++j) {
+                        ExprEval tailCheck = analyzeExpr(*expr.operands[j], nextEval.state, mode, recordFacts);
+                        allValid = allValid && tailCheck.contractExprValid;
+                    }
+                } else if (recordFacts) {
                     for (auto j = i + 2; j < expr.operands.size(); ++j)
                         markSkippedOperand(*expr.operands[j]);
+                }
                 falseStates = AbstractState::join(falseStates, nextEval.state);
                 resultBool = boolJoin(resultBool, BoolDomain::False);
                 activeState = AbstractState::unreachable();

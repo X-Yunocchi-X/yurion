@@ -209,6 +209,15 @@ private:
                 continue;
             }
 
+            if (fn.isExported &&
+                (fn.name == "__acrt_iob_func" || fn.name == "fputs" || fn.name == "fputc" ||
+                 fn.name == "fgetc" || fn.name == "fflush" || fn.name == "_exit")) {
+                addError("exported function '" + std::string(fn.name) +
+                             "' conflicts with reserved C runtime symbol",
+                         fn.offset);
+                continue;
+            }
+
             if (functionNameToIndex_.find(fn.name) != functionNameToIndex_.end()) {
                 addError("duplicate function declaration '" + std::string(fn.name) + "'", fn.offset);
                 continue;
@@ -400,6 +409,10 @@ private:
             return;
         }
         if (const auto* forInf = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
+            if (inCodeContext()) {
+                addError("infinite 'for {}' loop is not allowed in a 'code' context",
+                         forInf->offset);
+            }
             analyzeBlockInNewScope(*forInf->body);
             return;
         }
@@ -415,6 +428,9 @@ private:
     }
 
     void analyzeContractStmt(const ContractStmt& stmt) {
+        if (stmt.kind == ContractStmtKind::Assert && inCodeContext()) {
+            addError("'assert' is not allowed in a 'code' context", stmt.offset);
+        }
         const bool isStaticProve = (stmt.kind == ContractStmtKind::Prove);
         ++inContractPredicateDepth_;
         if (isStaticProve) {
@@ -761,6 +777,9 @@ private:
     }
 
     void analyzeForCond(const ForCondStmt& stmt) {
+        if (inCodeContext()) {
+            addError("'for <condition>' loop is not allowed in a 'code' context", stmt.offset);
+        }
         const ExprType condType = analyzeExpr(*stmt.condition);
         markMaterializedIfCode(*stmt.condition, condType);
         if (condType.base != Type::Error && condType.base != Type::Bool) {
@@ -1151,7 +1170,7 @@ private:
                          "' from a 'code' context",
                      call.offset);
         }
-        if (inStaticProveDepth_ > 0) {
+        if (inContractPredicateDepth_ > 0) {
             addError("cannot call built-in IO function '" + std::string(call.callee) +
                          "' in a contract predicate",
                      call.offset);
@@ -1167,7 +1186,7 @@ private:
                 }
                 return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
             }
-            if (!inCodeContext() && inStaticProveDepth_ == 0) {
+            if (!inCodeContext() && inContractPredicateDepth_ == 0) {
                 result_.builtinIos[&call] = BuiltinIoKind::ReadI32;
             }
             return recordExpr(call, ExprType{Type::I32, ValueKind::Value});
@@ -1197,7 +1216,7 @@ private:
             return recordExpr(call, ExprType{Type::Error, ValueKind::Value});
         }
 
-        if (!inCodeContext() && inStaticProveDepth_ == 0) {
+        if (!inCodeContext() && inContractPredicateDepth_ == 0) {
             if (argType.base == Type::I32) {
                 result_.builtinIos[&call] =
                     isPrintln ? BuiltinIoKind::PrintlnI32 : BuiltinIoKind::PrintI32;
@@ -1294,28 +1313,6 @@ private:
         }
     }
 
-    // Only same-region returns and assertions require control independently
-    // of a loop's data outputs. Do not descend into nested Code expressions.
-    bool requiresCodeControl(const Stmt& stmt) const {
-        if (dynamic_cast<const ReturnStmt*>(&stmt)) return true;
-        if (auto* c = dynamic_cast<const ContractStmt*>(&stmt))
-            return c->kind == ContractStmtKind::Assert;
-        if (auto* block = dynamic_cast<const BlockStmt*>(&stmt)) {
-            for (const auto& child : block->statements)
-                if (requiresCodeControl(*child)) return true;
-        }
-        if (auto* branch = dynamic_cast<const IfStmt*>(&stmt))
-            return requiresCodeControl(*branch->thenBranch) ||
-                   (branch->elseBranch && requiresCodeControl(*branch->elseBranch));
-        if (auto* loop = dynamic_cast<const ForCondStmt*>(&stmt))
-            return requiresCodeControl(*loop->body);
-        if (auto* loop = dynamic_cast<const ForInStmt*>(&stmt))
-            return requiresCodeControl(*loop->body);
-        if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt))
-            return requiresCodeControl(*loop->body);
-        return false;
-    }
-
     bool guaranteedReturns(const Stmt& stmt) const {
         if (dynamic_cast<const ReturnStmt*>(&stmt) != nullptr) {
             return true;
@@ -1333,8 +1330,8 @@ private:
                    guaranteedReturns(*ifStmt->thenBranch) &&
                    guaranteedReturns(*ifStmt->elseBranch);
         }
-        if (auto* loop = dynamic_cast<const ForInfiniteStmt*>(&stmt)) {
-            return !inCodeContext() || requiresCodeControl(*loop->body);
+        if (dynamic_cast<const ForInfiniteStmt*>(&stmt) != nullptr) {
+            return !inCodeContext();
         }
         return false;
     }

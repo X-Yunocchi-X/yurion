@@ -140,8 +140,14 @@ public:
             auto* signature = llvm::FunctionType::get(type(info.returnType), params, false);
             auto linkage = info.isExported ? llvm::Function::ExternalLinkage
                                            : llvm::Function::InternalLinkage;
+            std::string irName(info.name);
+            if (!info.isExported &&
+                (irName == "__acrt_iob_func" || irName == "fputs" || irName == "fputc" ||
+                 irName == "fgetc" || irName == "fflush" || irName == "_exit")) {
+                irName = "__yurion.user." + irName;
+            }
             functions.push_back(llvm::Function::Create(signature, linkage,
-                                                       llvm::StringRef(info.name), module));
+                                                       llvm::StringRef(irName), module));
         }
         std::string errors;
         llvm::raw_string_ostream log(errors);

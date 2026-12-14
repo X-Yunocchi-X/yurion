@@ -383,7 +383,7 @@ IntInterval IntInterval::widen(const IntInterval& prev,
 
     std::optional<MathInt> lo = prev.lower_;
     if (!next.lower_.has_value()) {
-        lo = limit.lower_;
+        lo = std::nullopt;
     } else if (prev.lower_.has_value() && *next.lower_ < *prev.lower_) {
         lo = limit.lower_;
         if (lo.has_value() && *next.lower_ < *lo) {
@@ -393,7 +393,7 @@ IntInterval IntInterval::widen(const IntInterval& prev,
 
     std::optional<MathInt> hi = prev.upper_;
     if (!next.upper_.has_value()) {
-        hi = limit.upper_;
+        hi = std::nullopt;
     } else if (prev.upper_.has_value() && *next.upper_ > *prev.upper_) {
         hi = limit.upper_;
         if (hi.has_value() && *next.upper_ > *hi) {

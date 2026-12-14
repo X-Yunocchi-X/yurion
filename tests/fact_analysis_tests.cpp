@@ -68,17 +68,11 @@ void testDeferredFacts() {
         "code func f() i32 { if (2147483647 + 1) > 0 { let a = 2; } prove false; return 3; }",
         "code func f() i32 { var a = 1; if (2147483647 + 1) > 0 { a = 2; } "
         "else { a = 2; } prove a == 2; return 3; }",
-        "code func f() i32 { for true {} prove false; return 1; }",
         "code func f(x: i32, b: bool) i32 { if b { trustme x > 0; } "
         "else { trustme x > 0; } prove x > 0; return 1; }",
-        "code func f() i32 { var x = 1; for (1 / 0) > 0 { x = 1; } "
-        "prove x == 1; return x; }",
         "code func f() i32 { for i in 0..(2147483647 + 1) { prove false; } return 1; }",
-        "code func f() i32 ensures result == 5 { for {} return 1; }",
         "code func f(n: i32) i32 ensures result == 1 { var a = 0; for i in 0..n { a = 1; } return a; }",
         "code func f() i32 { code let unused = { prove false; return 0; }; return 1; }",
-        "code func f(x: i32) i32 ensures result > 0 { assert x > 0; return x; } "
-        "func g(x: i32) i32 { code let v = f(x); prove v > 0; return 0; }",
         "code func f(x: i32) i32 { let v = x + 1; prove v <= 2147483647; return 1; }"
     }) {
         Pipeline bad(source);
@@ -94,11 +88,8 @@ void testDeferredFacts() {
         code func branch(b: bool) i32 {
             var a = 2147483647 + 1;
             if b { a = 5; prove a == 5; return a; }
-            assert a <= 2147483647;
             return 1;
         }
-        code func unused() i32 ensures result == 3 { for {} prove true; return 3; }
-        code func stuck() i32 { var x = 0; for { x = 1; } return x; }
         code func zero() i32 ensures result == 0 { var x = 0; for i in 1..1 { x = 3; } return x; }
         code func one() i32 ensures result == 1 {
             var x = 0; for i in 2147483647..=2147483647 { x++; } return x;
@@ -107,12 +98,8 @@ void testDeferredFacts() {
     )");
     CHECK(paths.parsed.ok() && paths.sema.ok() && !paths.facts.hasErrors());
     const auto& functions = paths.parsed.program.functions;
-    CHECK(paths.facts.obligations.at(1).status == ObligationStatus::RuntimeRequired);
-    CHECK(paths.facts.obligations.at(1).dependencyOrigins & FactOrigin::Conditional);
-    CHECK(paths.facts.stmtReachable.at(functions[1].body->statements.back().get()));
-    CHECK(!paths.facts.stmtReachable.at(functions[2].body->statements.back().get()));
-    CHECK(!paths.facts.functionReturnValues.contains(&functions[2]));
-    CHECK(!paths.facts.functionReturnValues.contains(&functions[5]));
+    CHECK(paths.facts.stmtReachable.at(functions[0].body->statements.back().get()));
+    CHECK(!paths.facts.functionReturnValues.contains(&functions[3]));
 }
 
 void testMissingBindingsAndFallback() {
@@ -483,7 +470,7 @@ void testCodeLetReachabilityAndRefinementPurity() {
             "func codeBlockUnusedOverflow() i32 {\n"
             "    code let task = {\n"
             "        let unused = 2147483647 + 1;\n"
-            "        assert true;\n"
+            "        prove true;\n"
             "        return 99;\n"
             "    };\n"
             "    return task;\n"
@@ -775,29 +762,29 @@ void testClampBoundsCyclicContractsAndCodeObligations() {
         CHECK(pUnsup.parsed.ok() && pUnsup.sema.ok() && pUnsup.facts.hasErrors());
     }
 
-    // 4) Code block `assert` obligation recorded without leaking internal facts to outer statements.
+    // 4) Code block `trustme` obligation recorded without leaking internal facts to outer statements.
     {
         Pipeline pCodeOb(
             "func f(x: i32) i32 {\n"
             "    code let task = {\n"
-            "        assert x in 0..100;\n"
+            "        trustme x in 0..100;\n"
             "        return x * 2;\n"
             "    };\n"
             "    let outer = x * 2;\n"
             "    return outer;\n"
             "}\n");
         CHECK(pCodeOb.parsed.ok() && pCodeOb.sema.ok() && !pCodeOb.facts.hasErrors());
-        // `outer = x * 2` must NOT use the undemanded Code block's `assert x in 0..100;`!
+        // `outer = x * 2` must NOT use the undemanded Code block's `trustme x in 0..100;`!
         const auto* outerDecl =
             dynamic_cast<const VarDeclStmt*>(pCodeOb.parsed.program.functions[0].body->statements[1].get());
         CHECK(outerDecl && pCodeOb.facts.exprSafety.at(outerDecl->initializer.get()) == SafetyResult::Unknown);
-        bool sawAssertInCode = false;
+        bool sawTrustInCode = false;
         for (const auto& ob : pCodeOb.facts.obligations) {
-            if (ob.kind == ObligationKind::AssertCheck && ob.status == ObligationStatus::RuntimeRequired) {
-                sawAssertInCode = true;
+            if (ob.kind == ObligationKind::TrustmeCheck && ob.status == ObligationStatus::TrustUnchecked) {
+                sawTrustInCode = true;
             }
         }
-        CHECK(sawAssertInCode);
+        CHECK(sawTrustInCode);
     }
 }
 
@@ -846,13 +833,13 @@ void testContractSoundnessFixes() {
         CHECK(wDecl && p.facts.exprSafety.at(wDecl->initializer.get()) == SafetyResult::ProvenSafe);
     }
 
-    // 4) Facts depending on an unexecuted runtime `assert` inside an undemanded Code block
+    // 4) Facts depending on an unexecuted `trustme` inside an undemanded Code block
     //    must NOT be treated as unconditional facts outside the block.
     {
         Pipeline p(
             "func f(x: i32) i32 {\n"
             "    code let task = {\n"
-            "        assert x in 0..100;\n"
+            "        trustme x in 0..100;\n"
             "        return x * 2;\n"
             "    };\n"
             "    prove task in 0..=198;\n"

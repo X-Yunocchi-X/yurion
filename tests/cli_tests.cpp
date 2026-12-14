@@ -321,7 +321,7 @@ void testCodeStraightLineConditionalLoopsAndHistory(const fs::path& yurionExe,
 
     const std::string conditional = R"(
         code func choose(b: bool, x: i32, y: i32) i32 {
-            if b { assert x > 0; return x; }
+            if b { return x; }
             return y;
         }
         code func wrap(b: bool, x: i32) i32 {
@@ -435,9 +435,9 @@ void testAllPanicReasonsAndLocations(const fs::path& yurionExe, const fs::path& 
     CHECK(rShift.stdError.find("panic: invalid shift amount") != std::string::npos);
     CHECK(rShift.stdError.find(":3:") != std::string::npos);
 
-    // 5. Assert failure (inside Code function, must point to line 2 inside `f`, not caller line 6).
+    // 5. Assert failure (inside helper function, must point to line 2 inside `f`, not caller line 6).
     const std::string assertSrc =
-        "code func f(x: i32) i32 {\n"
+        "func f(x: i32) i32 {\n"
         "    assert x > 0;\n"
         "    return x;\n"
         "}\n"

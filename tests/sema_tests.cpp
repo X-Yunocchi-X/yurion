@@ -210,14 +210,27 @@ void testFunctionChecksAndReturnPaths() {
     CHECK(!analyzeSource("func f(a: i32) i32 { if a > 0 { return 1; } }").ok());
     // Condition/range loop might execute 0 times, so not guaranteed to return.
     CHECK(!analyzeSource("func f(n: i32) i32 { for i in 0..n { return i; } }").ok());
-    // Infinite loop without break cannot fall through to end of function.
+    // Infinite loop without break cannot fall through to end of function (ordinary context only).
     CHECK(analyzeSource("func f() i32 { for { let x = 1; } }").ok());
+    CHECK(analyzeSource("func f(b: bool) i32 { for b { let x = 1; } return 0; }").ok());
+    CHECK(analyzeSource("func f(b: bool) i32 { assert b; return 0; }").ok());
+
+    // Code contexts forbid unbounded condition loops, infinite loops, and assert.
     CHECK(!analyzeSource("code func f() i32 { for {} }").ok());
     CHECK(!analyzeSource("code func f() i32 { for { code let t = { return 1; }; } }").ok());
     CHECK(!analyzeSource("code func f(b: bool) i32 { if b { return 1; } else { for {} } }").ok());
-    CHECK(analyzeSource("code func f() i32 { for {} return 10; }").ok());
-    CHECK(analyzeSource("code func f(b: bool) i32 { for { if b { return 1; } } }").ok());
-    CHECK(analyzeSource("code func f(b: bool) i32 { for { assert b; } }").ok());
+    CHECK(!analyzeSource("code func f() i32 { for {} return 10; }").ok());
+    CHECK(!analyzeSource("code func f(b: bool) i32 { for { if b { return 1; } } }").ok());
+    CHECK(!analyzeSource("code func f(b: bool) i32 { for b { return 1; } return 0; }").ok());
+    CHECK(!analyzeSource("code func f(b: bool) i32 { assert b; return 0; }").ok());
+    CHECK(!analyzeSource("func f(b: bool) i32 { code let t = { for {} return 1; }; return t; }").ok());
+    CHECK(!analyzeSource("func f(b: bool) i32 { code let t = { for b { return 1; } return 0; }; return t; }").ok());
+    CHECK(!analyzeSource("func f(b: bool) i32 { code let t = { assert b; return 1; }; return t; }").ok());
+    // Exported functions must not conflict with reserved C runtime symbols.
+    CHECK(!analyzeSource("export func fputs(x: i32) i32 { return x; }").ok());
+    CHECK(!analyzeSource("export func fflush() void { return; }").ok());
+    CHECK(!analyzeSource("export func _exit(x: i32) void { return; }").ok());
+    CHECK(analyzeSource("func fputs(x: i32) i32 { return x; }").ok());
     // Syntax error must stop semantic analysis.
     {
         const SemaResult res = analyzeSource("func f() i32 { let x = ; }");

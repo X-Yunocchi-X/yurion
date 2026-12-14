@@ -13,6 +13,7 @@
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <thread>
 
 namespace yurion {
 namespace {
@@ -667,20 +668,29 @@ ProcessResult runProcess(const fs::path& executable,
 
     result.launched = true;
 
-    // Feed stdin data (if any) and close the write end so the child observes EOF.
+    // Feed stdin data asynchronously on a dedicated thread so large inputs (> OS pipe buffer)
+    // never deadlock against stdout/stderr or starve timeout enforcement.
+    std::atomic<bool> stdinDone{false};
+    std::thread stdinWriter;
     if (stdinWrite != nullptr) {
-        std::size_t writtenTotal = 0;
-        const std::size_t totalSize = stdinData->size();
-        while (writtenTotal < totalSize) {
-            DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(totalSize - writtenTotal, 4096));
-            DWORD writtenNow = 0;
-            if (!WriteFile(stdinWrite, stdinData->data() + writtenTotal, chunk, &writtenNow, nullptr) ||
-                writtenNow == 0) {
-                break;
+        std::string payload(stdinData->data(), stdinData->size());
+        HANDLE pipeHandle = stdinWrite;
+        stdinWrite = nullptr;
+        stdinWriter = std::thread([pipeHandle, data = std::move(payload), &stdinDone]() {
+            std::size_t writtenTotal = 0;
+            const std::size_t totalSize = data.size();
+            while (writtenTotal < totalSize) {
+                DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(totalSize - writtenTotal, 4096));
+                DWORD writtenNow = 0;
+                if (!WriteFile(pipeHandle, data.data() + writtenTotal, chunk, &writtenNow, nullptr) ||
+                    writtenNow == 0) {
+                    break;
+                }
+                writtenTotal += writtenNow;
             }
-            writtenTotal += writtenNow;
-        }
-        closeHandleSafe(stdinWrite);
+            CloseHandle(pipeHandle);
+            stdinDone.store(true, std::memory_order_release);
+        });
     }
 
     bool waitFailed = false;
@@ -728,6 +738,15 @@ ProcessResult runProcess(const fs::path& executable,
 
     closeHandleSafe(stdoutRead);
     closeHandleSafe(stderrRead);
+
+    if (stdinWriter.joinable()) {
+        if (!stdinDone.load(std::memory_order_acquire)) {
+            // Cancel any blocked WriteFile if a grandchild inherited stdinRead
+            // (for example when Job Object assignment was unavailable).
+            CancelSynchronousIo(static_cast<HANDLE>(stdinWriter.native_handle()));
+        }
+        stdinWriter.join();
+    }
 
     result.output = result.stdOutput;
     if (!result.stdError.empty()) {

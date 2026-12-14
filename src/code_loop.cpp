@@ -39,11 +39,37 @@ struct Planner {
                 if (n.nestedRegion) return true;
                 if (n.selector) work.push_back(*n.selector);
                 for (const auto& edge : n.alternatives) work.push_back(edge.value);
+                if (n.kind == K::LoopExit && n.loop) {
+                    const auto& child = g.loops[*n.loop];
+                    if (child.start) work.push_back(*child.start);
+                    if (child.end) work.push_back(*child.end);
+                    if (child.condition) work.push_back(*child.condition);
+                }
                 if (auto it = g.calls.find(v); it != g.calls.end())
                     for (auto arg : it->second.arguments) work.push_back(arg);
             }
             const auto& inputs = g.nodes[v].inputs;
             work.insert(work.end(), inputs.begin(), inputs.end());
+        }
+        return false;
+    }
+
+    bool usesLoopExit(ComputationId root) const {
+        std::vector<ComputationId> work{root};
+        std::vector<bool> seen(g.nodes.size());
+        while (!work.empty()) {
+            auto v = work.back();
+            work.pop_back();
+            if (seen[v]) continue;
+            seen[v] = true;
+            const auto& n = g.nodes[v];
+            if (n.kind == K::LoopExit) return true;
+            if (n.kind == K::LoopHeader) continue;
+            if (n.selector) work.push_back(*n.selector);
+            for (const auto& edge : n.alternatives) work.push_back(edge.value);
+            if (auto it = g.calls.find(v); it != g.calls.end())
+                for (auto arg : it->second.arguments) work.push_back(arg);
+            work.insert(work.end(), n.inputs.begin(), n.inputs.end());
         }
         return false;
     }
@@ -110,6 +136,7 @@ struct Planner {
                 if (other.header != c.header && depends(v, other.header, true)) return false;
             p.update = edge.value;
             if (!depends(v, c.header, true)) {
+                if (usesLoopExit(v)) return false;
                 p.schedule = LoopSchedule::Select;
                 return true;
             }
@@ -119,6 +146,8 @@ struct Planner {
     }
 
     bool plan(LoopRecord& l) const {
+        // Code contexts only permit finite range loops (HalfOpen / Inclusive).
+        if (!l.index) return false;
         auto& p = l.plan;
         p.schedule = LoopSchedule::Control;
         for (std::size_t i = 0; i < l.carried.size(); ++i)
@@ -133,7 +162,7 @@ struct Planner {
                 bool feeds = false;
                 for (const auto& c : outer.carried)
                     feeds |= g.demanded.nodes[c.output] && *c.backedge == output;
-                if (!feeds || !l.index || !outer.index || !outer.bypass) return false;
+                if (!feeds || !outer.index || !outer.bypass) return false;
             } else {
                 if (!entry.next) return false;
                 const auto& next = g.controls[*entry.next];
@@ -142,26 +171,19 @@ struct Planner {
                     if (!s.requiredOnReach) continue;
                     if (s.kind == StepKind::Return) {
                         auto root = *g.regions[next.region].returns[s.index].value;
-                        required = l.index ? first(root, output) : depends(root, output);
+                        required = first(root, output);
                     }
-                    if (l.index || s.kind != StepKind::Check) break;
+                    break;
                 }
                 if (!required) return false;
             }
-            if (l.index) return l.bypass && range(l);
-            if (l.bypass && l.condition && (g.nodes[*l.condition].kind == K::Constant ||
-                                            g.nodes[*l.condition].kind == K::Parameter))
-                return true;
+            return l.bypass && range(l);
         }
 
-        // The only forward data update in a control loop is the first
-        // operand of the next test. No latch runs after an early return.
+        // Control-only range loop (early return or enabled checkTrust):
+        // no carried loop-header data dependencies are permitted.
         for (const auto& c : l.carried) {
-            if (!g.demanded.nodes[c.header]) continue;
-            if (!l.condition || !first(*l.condition, c.header)) return false;
-            if (!p.history.empty() && l.carried[p.history.front()].header != c.header)
-                return false;
-            p.testHeader = c.header;
+            if (g.demanded.nodes[c.header]) return false;
         }
         return true;
     }

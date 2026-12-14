@@ -250,3 +250,12 @@ set_target_properties(cli_tests PROPERTIES
 )
 target_link_libraries(cli_tests PRIVATE yurion_toolchain)
 add_test(NAME yurion_cli_tests COMMAND cli_tests $<TARGET_FILE:yurion>)
+
+add_executable(audit_tests tests/audit_tests.cpp)
+set_target_properties(audit_tests PROPERTIES
+    CXX_STANDARD 20
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+target_link_libraries(audit_tests PRIVATE yurion_toolchain)
+add_test(NAME yurion_audit_tests COMMAND audit_tests $<TARGET_FILE:yurion>)

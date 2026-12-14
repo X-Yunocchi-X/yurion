@@ -278,10 +278,10 @@ private:
             std::optional<ComputationId> back;
             if (loop.backedge) {
                 back = after.at(symbol);
-                graph.nodes[header].alternatives.push_back(
-                    {*back, *loop.backedge, IterationRelation::PreviousIteration});
             }
             if (!back || *back == header) continue;
+            graph.nodes[header].alternatives.push_back(
+                {*back, *loop.backedge, IterationRelation::PreviousIteration});
             // An infinite loop can be demanded for its output but cannot supply a value.
             auto output = node(region, ComputationKind::LoopExit, sema.symbols[symbol].baseType);
             graph.nodes[output].loop = id;
